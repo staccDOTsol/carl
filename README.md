@@ -268,8 +268,80 @@ The session manages the download lifecycle:
 
 ## Links
 
-- Source & releases: https://github.com/vincenzopalazzo/carl
+- Source & releases: https://github.com/staccDOTsol/carl
 - Listed on [nostrapps.com](https://nostrapps.com/) (Nostr apps directory)
+
+## Roadmap: End-to-End Carl Fleet (Onion-Only)
+
+**Goal:** Build a complete vertical slice per `carl-fleet-e2e-spec.md`: a 1:1 Hugging Face catalog, BitTorrent artifact distribution over Tor v3 onion services, a marketplace of independent inference workers, and an aichat.fyi-style chat UI. **Every runtime path is onion-only — no clearnet fallback, no `https://` discovery, no tracker-only mode.**
+
+> **Honesty note:** this matrix is a literal reading of the spec against the current tree. It is NOT a release claim. Most of the fleet is not built yet. The fork is a BitTorrent client with Tor-hidden-service seeding and *clearnet* Nostr discovery — the discovery layer is exactly what the spec says to replace.
+
+### Spec coverage matrix (hit / miss)
+
+Legend: ✅ hit · 🟡 partial · ❌ miss (not built) · ⛔ present but **violates** onion-only invariant
+
+| # | Spec requirement (§) | Status | Evidence / gap |
+|---|----------------------|--------|----------------|
+| 1 | BitTorrent peer-wire core, choke, rarest-first, resume (§4) | ✅ | `wire.zig`, `session.zig`, `peer.zig`, `piece.zig`, `resume_data.zig` — upstream-tested |
+| 2 | Tor v3 hidden-service **seeding** (ADD_ONION) (§2, §4) | ✅ | `tor_control.zig` creates ephemeral v3 onion; `--tor-seed` path |
+| 3 | SOCKS5/5h + HTTP CONNECT proxy tunneling (§4) | ✅ | `proxy.zig` — fail-closed anonymity mode |
+| 4 | **Onion-only peer discovery / rendezvous** (§4) | ❌ | Spec requires onion rendezvous returning v3 seed endpoints. Tree has **none** — needs `rendezvous.zig` |
+| 5 | Nostr discovery via relays (§4 "replace clearnet") | ⛔ | `nostr.zig`, `relay.zig`, `peer_announce.zig`, `ws.zig` (13 files) dial **clearnet `wss://` relays**. Must be re-routed onion-only or removed |
+| 6 | Public trackers / DHT / uTP / LAN / clearnet webseed (§4 "disable") | ⛔ | `tracker.zig`, `udp_tracker.zig`, `dht.zig`, webseed in `session.zig` all active. Only disabled under `--proxy`. Spec: disable outside app too |
+| 7 | BitTorrent v2 / BEP 52 (§4) | ❌ | Only v1. (`v2` grep hits are `sqlite3_prepare_v2` + nostr tags, not BEP 52) |
+| 8 | HF 1:1 catalog: repo IDs, cards, revisions, paths (§3) | ❌ | 0 files reference catalog/HF. Needs `catalog.zig` + importer |
+| 9 | Canonical versioned manifests, domain separation (§3) | ❌ | 0 `manifest` hits. Needs manifest schema + signer |
+| 10 | Run gate: resolve→cache→fetch→verify SHA-256→admit (§3) | ❌ | Not built. Current verify is per-piece SHA-1 only |
+| 11 | Qwencoin anchor + Merkle leaf→root proof (§3, §6) | ❌ | 0 `qwencoin`/`anchor`/`merkle` hits |
+| 12 | Signed worker offers + scheduling (§5) | ❌ | `worker` hits are DHT/mirror threads, not inference workers |
+| 13 | OpenAI-shaped streaming inference endpoint (§5) | ❌ | Not built |
+| 14 | Receipts: bind job→model→offer, settle once (§5) | ❌ | 0 `receipt` hits |
+| 15 | Payments: x402-style capped fixed-price (§5) | ❌ | 0 `x402` hits |
+| 16 | Replay verification badge (§6) | ❌ | `replay` hits are drive-state replay, not inference replay |
+| 17 | 4 distinct verification badges (§6) | ❌ | Not built |
+| 18 | Discover / Chat / Library UI (§7) | ❌ | 0 `chat` hits. Desktop app exists upstream but not the fleet views |
+| 19 | Network-isolated daemon + OS-ACL IPC (§2) | 🟡 | `daemon.zig`, `manager.zig` exist; no ACL isolation or network-less renderer |
+| 20 | Desktop targets: macOS/Windows/Linux x64+arm64 (§7) | 🟡 | Linux/macOS build; **Windows native blocked** (see below) |
+| 21 | iPhone demo + on-device Qwen4 gate (§7) | ❌ | Not started |
+
+**Tally: 3 ✅ · 2 🟡 · 16 ❌/⛔.** The transport primitives exist; the fleet (catalog, onion-only discovery, workers, receipts, payments, badges, UI) does not.
+
+### What must change to satisfy onion-only (the correction)
+
+The spec's hard invariant: *"All runtime discovery, catalog assets, torrent traffic, chat streams, rendezvous, receipt lookups, and checkout use onion services. No … clearnet fallback."* Concretely:
+
+1. **Kill clearnet discovery.** The Nostr relay path (`wss://…`) and public trackers/DHT must not dial the open internet. Replace with onion rendezvous services that return validated v3 seed endpoints.
+2. **Restrict egress to Tor.** Force every outbound socket through the Tor SOCKS port; an accidental library dial must fail, not leak.
+3. **Prove it.** Network trace showing zero direct egress for discovery *and* payload; killing Tor must stop both paths.
+
+### Upstream E2E findings (from `docs/tor-hidden-service.md`, verified 2026-06-03)
+
+- **Payload went over Tor; discovery didn't.** Mac-to-VPS transfer matched SHA-256, but Nostr still used clearnet. *Mitigation:* ship signed `.torrent` metadata with a v3 onion seed, then add onion-only peer discovery. Restrict client egress to Tor and test that killing Tor stops both paths.
+- **Magnet-only metadata could stall;** a sparse output looked like zeros before completion. *Mitigation:* ship the full `.torrent`, keep partials out of the runnable/reseedable library, and expose files only after piece **and** final-file verification.
+- **Seed onions change on restart.** *Mitigation:* use persistent keys for dedicated seeds, or expire and re-sign announcements when an address changes. Test restart + rediscovery with a multi-file model, not just the upstream PDF.
+
+### Product feedback incorporated
+
+- **HF is the catalog, not the trust authority.** Keep repo IDs, revisions, paths, and cards 1:1. An importer can fetch upstream; clients stay onion-only. Matching local HF files can reseed without fetching again. Treat hostile artifacts as a real threat (the "intelligence honeypots are widespread" claim is *not* verified).
+- **Nobody should check a SHA manually.** One person you already trust can vouch for the exact manifest digest and runner using the existing Qwencoin/AIChat trust graph. The client still hashes its own files. Keep personal vouches private by default; slash only objectively provable claims covered by the rules. A matching hash is **not** a safety badge: no publisher code by default, and sandbox execution without network or secrets.
+- **The fleet is the product, not just a downloader.** Keep stock HF models intact. Prove two independent operators can discover, fetch, reseed, and settle a paid run directly, without credits or reputation points. Separate membership, file integrity, and inference replay on the receipt. Tor doesn't hide prompts from the worker; remote is explicit, and on-device Qwen4 on iPhone stays a separate test gate.
+
+### Build status
+
+- **Linux / macOS:** builds with Zig 0.16.0 (`zig build`, `zig build test`).
+- **Windows native:** ⛔ blocked — 7 compile errors. Root cause: the connect helpers use raw POSIX libc (`std.c.socket`→`fcntl`→`connect`→`poll`→`getsockopt`), but on Windows `std.c.fd_t` is `HANDLE` while `std.c.socket()` returns `c_int`, and `posix.read`/`setsockopt`/`Sigaction`/`poll` are POSIX-only. Needs a Winsock2 compat layer (`src/windows_compat.zig` scaffolded, not yet wired in).
+- **Fast path:** cross-compile for Linux and run under WSL2 (Ubuntu-24.04 present on host) to validate the vertical slice while the Windows port lands.
+
+### Delivery sequence (spec §8)
+
+1. **Transport** — fork baseline, remove clearnet discovery, manifest + one onion seed, transfer a redistributable fixture, prove no direct egress. *(in progress)*
+2. **Catalog & reuse** — project exact HF revisions over onion, two seeds, zero-redownload reuse, corrupt-piece rejection, Qwencoin anchor + negative cases.
+3. **Desktop slice & open fleet** — two dissimilar desktop targets, stock model on supported backends, stream from independent onion workers, verifier replay.
+4. **Payments** — two independent paid workers, quote/cap/success/duplicate/cancel/timeout/dispute, no double-settlement.
+5. **iPhone** — real-device local candidate + remote Qwen4 via onion, no silent fallback, resumable download.
+
+---
 
 ## License
 
