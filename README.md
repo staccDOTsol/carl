@@ -321,11 +321,23 @@ The spec's hard invariant: *"All runtime discovery, catalog assets, torrent traf
 - **Magnet-only metadata could stall;** a sparse output looked like zeros before completion. *Mitigation:* ship the full `.torrent`, keep partials out of the runnable/reseedable library, and expose files only after piece **and** final-file verification.
 - **Seed onions change on restart.** *Mitigation:* use persistent keys for dedicated seeds, or expire and re-sign announcements when an address changes. Test restart + rediscovery with a multi-file model, not just the upstream PDF.
 
+**What Carl's upstream E2E actually found** (from [tor-hidden-service.md](https://github.com/vincenzopalazzo/carl/blob/main/docs/tor-hidden-service.md#verified-end-to-end-test-2026-06-03)):
+
+- The payload went over Tor; discovery didn't. Mac-to-VPS transfer matched SHA-256, but Nostr still used clearnet. Mitigation: ship signed .torrent metadata with a v3 onion seed, then add onion-only peer discovery. Restrict client egress to Tor and test that killing Tor stops both paths.
+- Magnet-only metadata could stall; a sparse output looked like zeros before completion. Mitigation: ship the full .torrent, keep partials out of the runnable/reseedable library, and expose the files only after piece and final file verification.
+- Seed onions change on restart. Mitigation: use persistent keys for dedicated seeds, or expire and re-sign announcements when an address changes. Test restart and rediscovery with a multi-file model, not just the upstream PDF.
+
 ### Product feedback incorporated
 
 - **HF is the catalog, not the trust authority.** Keep repo IDs, revisions, paths, and cards 1:1. An importer can fetch upstream; clients stay onion-only. Matching local HF files can reseed without fetching again. Treat hostile artifacts as a real threat (the "intelligence honeypots are widespread" claim is *not* verified).
 - **Nobody should check a SHA manually.** One person you already trust can vouch for the exact manifest digest and runner using the existing Qwencoin/AIChat trust graph. The client still hashes its own files. Keep personal vouches private by default; slash only objectively provable claims covered by the rules. A matching hash is **not** a safety badge: no publisher code by default, and sandbox execution without network or secrets.
 - **The fleet is the product, not just a downloader.** Keep stock HF models intact. Prove two independent operators can discover, fetch, reseed, and settle a paid run directly, without credits or reputation points. Separate membership, file integrity, and inference replay on the receipt. Tor doesn't hide prompts from the worker; remote is explicit, and on-device Qwen4 on iPhone stays a separate test gate.
+
+**Feedback on our product spec** (user review of draft 1):
+
+- HF is the catalog, not the trust authority. Keep repo IDs, revisions, paths, and cards 1:1. An importer can fetch upstream; clients stay onion-only. Matching local HF files can reseed without fetching again. Treat hostile artifacts as a real threat; I didn't verify the claim that intelligence honeypots are widespread.
+- Nobody should check a SHA manually. One person you already trust can vouch for the exact manifest digest and runner using the existing Qwencoin/AIChat trust graph. The client still hashes its own files. Keep personal vouches private by default; slash only objectively provable claims covered by the rules. A matching hash is not a safety badge: no publisher code by default, and sandbox execution without network or secrets.
+- The fleet is the product, not just a downloader. Keep stock HF models intact. Prove two independent operators can discover, fetch, reseed, and settle a paid run directly, without credits or reputation points. Separate membership, file integrity, and inference replay on the receipt. Tor doesn't hide prompts from the worker; remote is explicit, and on-device Qwen4 on iPhone stays a separate test gate.
 
 ### Build status
 
