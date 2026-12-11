@@ -902,13 +902,24 @@ fn cmdSearch(
     var relay_urls: [][]const u8 = undefined;
     var relays_owned = false;
     if (single_relay) |r| {
+        // Onion-only build: an explicit --relay must still be an onion URL.
+        if (!carl.nostr_config.isOnionRelayUrl(r)) {
+            log.err("--relay '{s}' rejected: onion-only build requires ws://<v3>.onion relay URLs", .{r});
+            std.process.exit(1);
+        }
         const arr = try allocator.alloc([]const u8, 1);
         arr[0] = r;
         relay_urls = arr;
     } else {
-        relay_urls = carl.nostr_config.readRelays(ctx, allocator) catch |err| {
-            log.err("could not read relay config: {}", .{err});
-            std.process.exit(1);
+        relay_urls = carl.nostr_config.readRelays(ctx, allocator) catch |err| switch (err) {
+            error.NoRelays => {
+                log.err("no onion relays configured; discovery is onion-only. Add at least one ws://<v3>.onion relay to ~/.config/carl/relays (or pass --relay ws://<v3>.onion). Bundled bootstrap onion relays arrive with the Stage 1 onion-bootstrap task.", .{});
+                std.process.exit(1);
+            },
+            else => {
+                log.err("could not read relay config: {}", .{err});
+                std.process.exit(1);
+            },
         };
         relays_owned = true;
     }
@@ -922,9 +933,8 @@ fn cmdSearch(
 
     log.info("searching {d} relays for '{s}' (limit {d})", .{ relay_urls.len, query, limit });
 
-    // Many public relays (damus, nos.lol, …) reject NIP-50 `search` with
-    // CLOSED rather than ignoring it. Subscribe to recent kind-2003 events
-    // and match client-side instead.
+    // Many relays reject NIP-50 `search` with CLOSED rather than ignoring
+    // it. Subscribe to recent kind-2003 events and match client-side instead.
     const filter: carl.nostr.Filter = .{
         .kinds = &[_]u32{carl.nip35.kind_torrent},
         .limit = @max(limit, 100),

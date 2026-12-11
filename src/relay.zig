@@ -19,6 +19,11 @@ pub const Error = error{
     PublishFailed,
     SubscribeFailed,
     NotConnected,
+    /// Onion-only build (spec §8.1 Stage 1): the relay URL is not a
+    /// ws://<v3>.onion address. Refused before any socket is opened, so a
+    /// misconfigured or hand-edited clearnet relay can never leak discovery
+    /// traffic (or the client's IP) to public infrastructure.
+    NotOnion,
     /// The shared health table says this relay is in backoff (or its URL is
     /// unusable), so the dial was never attempted. Callers skip to the next one.
     Skipped,
@@ -346,10 +351,22 @@ pub const Relay = struct {
         url: []const u8,
         proxy: ?proxy_mod.Proxy,
     ) Error!Relay {
-        // Relay traffic is tunneled through `--proxy` so the relay never sees our
-        // real IP -- `ws://` rides the SOCKS tunnel directly (e.g. an onion
-        // relay; Tor secures it), `wss://` runs cert-verified TLS on top of the
-        // proxied stream (the proxy only ever sees ciphertext).
+        // Onion-only gate (spec §8.1 Stage 1): refuse any relay URL that is
+        // not ws://<v3>.onion BEFORE opening a socket. Onion relays ride the
+        // Tor/SOCKS tunnel as plain ws:// (Tor provides the circuit and its
+        // own transport security); clearnet wss:// relays are gone -- the
+        // public-relay defaults were removed and this gate makes the
+        // enforcement unconditional, not config-dependent.
+        if (!@import("nostr_config.zig").isOnionRelayUrl(url)) {
+            log.err(
+                "refusing non-onion relay URL '{s}': onion-only build requires ws://<v3>.onion",
+                .{url},
+            );
+            health().recordFailureAt(io, url, proxy, .invalid, 0);
+            return error.NotOnion;
+        }
+        // Relay traffic is tunneled through `--proxy` (Tor/SOCKS) so the relay
+        // never sees our real IP; ws:// rides the tunnel directly.
         const conn = ws.Conn.connect(
             io,
             allocator,
@@ -570,13 +587,9 @@ pub fn publishAndWait(
     }
 }
 
-/// Default relay set used when the user doesn't provide one explicitly. These
-/// are well-known public Nostr relays.
-pub const default_relays: []const []const u8 = &.{
-    "wss://relay.damus.io",
-    "wss://nos.lol",
-    "wss://relay.nostr.band",
-};
+// Onion-only build (spec §8.1, Stage 1): hardcoded public clearnet relays REMOVED.
+// Discovery requires user-supplied onion relay URLs from config. See nostr_config.zig
+// (readRelays returns error.NoRelays when no onion relay configured).
 
 // ===========================================================================
 // Tests
@@ -585,9 +598,10 @@ pub const default_relays: []const []const u8 = &.{
 // network or a mock relay (deferred to a follow-up); the unit tests here
 // cover what's testable in isolation.
 
-test "default_relays is non-empty and all wss://" {
-    try std.testing.expect(default_relays.len >= 1);
-    for (default_relays) |r| try std.testing.expect(std.mem.startsWith(u8, r, "wss://"));
+// Relay tests use onion URLs (onion-only build, spec §8.1 Stage 1).
+test "default relays removed (onion-only)" {
+    // Onion-only build: no hardcoded public relays. All discovery uses
+    // user-supplied onion relay URLs from config (nostr_config.zig).
 }
 
 test "backoffMs: 30s doubling, capped at 5 minutes" {

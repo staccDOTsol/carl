@@ -138,14 +138,14 @@ pub fn readSecretKey(ctx: Context, allocator: Allocator) !secp.SecretKey {
     return parseNsecFile(data);
 }
 
-/// Read the relay list from `<config>/relays` (one per line). Fall back to
-/// the default public relay set ONLY when the file is genuinely absent or
-/// the user wrote an empty file — any other I/O error (permissions, partial
-/// read, etc.) surfaces. A user who configured only private relays must not
-/// have their announce/search silently routed to the public defaults if
-/// their config file is unreadable for some reason. Caller owns the slice
-/// and each entry.
 /// Read the relay list from `<config>/relays` (one per line).
+/// Onion-only build (spec §8.1 Stage 1): there is NO public-relay fallback.
+/// A missing, empty, or all-clearnet file yields error.NoRelays — discovery
+/// fails closed rather than leaking to public infrastructure. Non-onion URLs
+/// are rejected with a warning; only `ws://<...>.onion` relay URLs are
+/// accepted (onion relays ride the SOCKS/Tor tunnel; Tor provides the
+/// encryption, so no TLS layer is needed or allowed here).
+/// Caller owns the slice and each entry.
 pub fn readRelays(ctx: Context, allocator: Allocator) ![][]const u8 {
     const dir = try configDir(ctx, allocator);
     defer allocator.free(dir);
@@ -163,7 +163,7 @@ pub fn readRelays(ctx: Context, allocator: Allocator) ![][]const u8 {
         allocator,
         .limited(64 * 1024),
     ) catch |err| switch (err) {
-        error.FileNotFound => return dupeDefaults(allocator),
+        error.FileNotFound => return error.NoRelays,
         else => return err,
     };
     defer allocator.free(data);
@@ -181,8 +181,8 @@ pub fn readRelays(ctx: Context, allocator: Allocator) ![][]const u8 {
 
         if (t.len == 0 or t[0] == '#') continue;
 
-        if (!std.mem.startsWith(u8, t, "wss://") and !std.mem.startsWith(u8, t, "ws://")) {
-            log.warn("ignoring invalid relay URL '{s}' (must be wss:// or ws://)", .{t});
+        if (!isOnionRelayUrl(t)) {
+            log.warn("ignoring non-onion relay URL '{s}' (onion-only build: must be ws://<v3>.onion)", .{t});
             continue;
         }
 
@@ -194,19 +194,24 @@ pub fn readRelays(ctx: Context, allocator: Allocator) ![][]const u8 {
 
     if (list.items.len == 0) {
         list.deinit(allocator);
-        return dupeDefaults(allocator);
+        return error.NoRelays;
     }
 
     return list.toOwnedSlice(allocator);
 }
 
-fn dupeDefaults(allocator: Allocator) ![][]const u8 {
-    const relay_mod = @import("relay.zig");
-    const out = try allocator.alloc([]const u8, relay_mod.default_relays.len);
-    for (relay_mod.default_relays, 0..) |r, i| {
-        out[i] = try allocator.dupe(u8, r);
-    }
-    return out;
+/// True for onion relay URLs: `ws://` scheme + a valid Tor v3 `.onion` host
+/// (56-char base32 label, port and path allowed). Clearnet `wss://` URLs and
+/// malformed hosts are rejected — this is the onion-only gate for discovery.
+pub fn isOnionRelayUrl(url: []const u8) bool {
+    const peer_announce = @import("peer_announce.zig");
+    if (!std.mem.startsWith(u8, url, "ws://")) return false;
+    const rest = url["ws://".len..];
+    // Host ends at the first ':' (port) or '/' (path).
+    var host_end: usize = 0;
+    while (host_end < rest.len and rest[host_end] != ':' and rest[host_end] != '/') host_end += 1;
+    if (host_end == 0) return false;
+    return peer_announce.isValidV3OnionHost(rest[0..host_end]);
 }
 
 pub fn freeRelays(allocator: Allocator, relays: [][]const u8) void {
@@ -240,8 +245,8 @@ pub fn writeRelays(
     for (relays) |relay| {
         const t = std.mem.trim(u8, relay, " \t");
         if (t.len == 0) continue;
-        if (!std.mem.startsWith(u8, t, "wss://") and !std.mem.startsWith(u8, t, "ws://")) {
-            log.warn("ignoring invalid relay URL '{s}' on write (must be wss:// or ws://)", .{t});
+        if (!isOnionRelayUrl(t)) {
+            log.warn("ignoring non-onion relay URL '{s}' on write (onion-only build: must be ws://<v3>.onion)", .{t});
             continue;
         }
         try file.writeStreamingAll(ctx.io, t);
@@ -304,4 +309,44 @@ test "parseNsecFile: rejects a non-nsec bech32 entity" {
 test "parseNsecFile: rejects garbage" {
     try std.testing.expectError(error.BadKeyFile, parseNsecFile("not bech32"));
     try std.testing.expectError(error.BadKeyFile, parseNsecFile(""));
+}
+test "isOnionRelayUrl: onion-only gate" {
+    var label: [56]u8 = undefined;
+    @memset(&label, 'a');
+    const onion = std.fmt.allocPrint(std.testing.allocator, "ws://{s}.onion", .{&label}) catch return;
+    defer std.testing.allocator.free(onion);
+    const onion_port = std.fmt.allocPrint(std.testing.allocator, "ws://{s}.onion:8080/nostr", .{&label}) catch return;
+    defer std.testing.allocator.free(onion_port);
+
+    try std.testing.expect(isOnionRelayUrl(onion));
+    try std.testing.expect(isOnionRelayUrl(onion_port));
+    // clearnet wss relays must be rejected
+    try std.testing.expect(!isOnionRelayUrl("wss://relay.damus.io"));
+    try std.testing.expect(!isOnionRelayUrl("ws://relay.example.com"));
+    // short / malformed onion hosts rejected
+    try std.testing.expect(!isOnionRelayUrl("ws://short.onion"));
+    try std.testing.expect(!isOnionRelayUrl("ws://"));
+    try std.testing.expect(!isOnionRelayUrl("http://abc.onion"));
+}
+
+test "readRelays: NoRelays when config absent (onion-only, no public fallback)" {
+    // Points at a config dir that cannot contain a relays file.
+    const allocator = std.testing.allocator;
+    const ctx: Context = .{
+        .io = std.testing.io,
+        .home = "Z:/nonexistent-carl-test-home",
+        .xdg_config_home = "Z:/nonexistent-carl-test-xdg",
+    };
+    // On a machine where that path genuinely has no relays file, this must
+    // fail closed with NoRelays (or a filesystem error) — never public relays.
+    const r = readRelays(ctx, allocator);
+    if (r) |relays| {
+        // Only acceptable if the file exists AND holds onion URLs; verify.
+        for (relays) |url| try std.testing.expect(isOnionRelayUrl(url));
+        freeRelays(allocator, relays);
+    } else |err| {
+        // `err` is a captured error value (error set), not an error union —
+        // compare directly instead of expectError.
+        try std.testing.expect(err == error.NoRelays);
+    }
 }
