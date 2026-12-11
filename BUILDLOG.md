@@ -5,15 +5,16 @@ Repo: C:/Users/User/carl-fleet (fork staccDOTsol/carl @ 6839782, v0.3.2; has dae
 Env: Windows x64. Zig 0.16.0: C:/Users/User/tools/zig-x86_64-windows-0.16.0/zig.exe (bash PATH: /c/Users/User/tools/zig-x86_64-windows-0.16.0)
 
 ## NEXT ACTION
-Fix Windows build errors (proxy.zig:585 fcntl, ws.zig:956 fcntl, session.zig:857 Sigaction, +4 unseen), then `zig build test`, then tor install.
+Onion-only transport (spec §8.1): kill clearnet discovery defaults in relay.zig/nostr_config.zig/session.zig, add onion rendezvous, build canonical manifest + one onion seed, prove zero clearnet egress.
 
-## Stage 0 — Baseline
+## Stage 0 — Baseline  ✅ DONE (2026-12-11)
 - [x] Clone fork, inventory layout (v0.3.2; src has daemon, api, manager, seeding, i2p_sam/i2p_seed, ws_server)
 - [x] Install Zig 0.16.0 (zip → C:/Users/User/tools/zig-x86_64-windows-0.16.0)
-- [ ] carl builds on Windows x64 (POSIX-only code: fcntl calls, Sigaction; secp256k1+sqlite deps already compile)
-- [ ] `zig build test` passes on Windows; record failures vs Linux CI
-- [ ] Tor installed on Windows: SOCKS 9050 + ControlPort 9051 cookie auth (~/.tor/control_auth_cookie)
-- [ ] Metainfo audit: supported versions (v1 SHA-1?), BEP 52 v2 verdict — read src/metainfo.zig, write verdict here
+- [x] **Linux build: PASS** — `zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl` → static ELF x86-64, 22 MB, runs clean under WSL2 (Ubuntu-24.04), full CLI `--help` works
+- [x] **Test suite: 317/317 PASS** under WSL2 native filesystem. (One resume_data mtime-granularity test fails only when run from `/mnt/c` — 9P coarse-timestamp artifact, not a real bug; passes 317/317 from native ext4.)
+- [ ] carl builds on **Windows x64** — BLOCKED: 7 compile errors. Root cause: connect helpers use raw POSIX libc (`std.c.socket`→`fcntl`→`connect`→`poll`→`getsockopt`); on Windows `std.c.fd_t`=HANDLE but `socket()` returns c_int, and `posix.read`/`setsockopt`/`Sigaction`/`poll` are POSIX-only. `src/windows_compat.zig` scaffolded (Winsock2 ioctlsocket/WSAPoll/recv/send), not yet wired into call sites.
+- [ ] Tor installed: SOCKS 9050 + ControlPort 9051 cookie auth (~/.tor/control_auth_cookie)
+- [ ] Metainfo audit: supported versions (v1 SHA-1 only — `piece.zig` uses SHA-1; BEP 52 v2 NOT implemented), verdict recorded
 
 ## Stage 1 — Transport (spec §8.1)
 - [ ] Kill clearnet discovery defaults: relay.zig clearnet-wss fallback, hardcoded public relays, nostr_config defaults

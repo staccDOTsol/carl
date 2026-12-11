@@ -329,9 +329,10 @@ The spec's hard invariant: *"All runtime discovery, catalog assets, torrent traf
 
 ### Build status
 
-- **Linux / macOS:** builds with Zig 0.16.0 (`zig build`, `zig build test`).
+- **Linux (x86_64-musl):** ✅ **verified.** `zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl` → static ELF, 22 MB. Runs clean under WSL2 (Ubuntu-24.04); full CLI works.
+- **Tests:** ✅ **317/317 pass** under WSL2 native filesystem. (One `resume_data` mtime test fails only when run from `/mnt/c` — a 9P coarse-timestamp artifact, not a real bug; passes from native ext4.)
 - **Windows native:** ⛔ blocked — 7 compile errors. Root cause: the connect helpers use raw POSIX libc (`std.c.socket`→`fcntl`→`connect`→`poll`→`getsockopt`), but on Windows `std.c.fd_t` is `HANDLE` while `std.c.socket()` returns `c_int`, and `posix.read`/`setsockopt`/`Sigaction`/`poll` are POSIX-only. Needs a Winsock2 compat layer (`src/windows_compat.zig` scaffolded, not yet wired in).
-- **Fast path:** cross-compile for Linux and run under WSL2 (Ubuntu-24.04 present on host) to validate the vertical slice while the Windows port lands.
+- **Fast path:** cross-compile for Linux and run under WSL2 to validate the vertical slice while the Windows port lands.
 
 ### Delivery sequence (spec §8)
 
