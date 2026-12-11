@@ -34,6 +34,8 @@ pub const workdir = @import("workdir.zig");
 pub const follow = @import("follow.zig");
 pub const drive_index = @import("drive_index.zig");
 pub const drive = @import("drive.zig");
+pub const onion = @import("onion.zig");
+pub const manifest = @import("manifest.zig");
 
 test {
     _ = bencode;
@@ -71,5 +73,7 @@ test {
     _ = follow;
     _ = drive_index;
     _ = drive;
+    _ = onion;
+    _ = manifest;
     _ = @import("integration_test.zig");
 }
