@@ -287,11 +287,11 @@ Legend: ✅ hit · 🟡 partial · ❌ miss (not built) · ⛔ present but **vio
 | 2 | Tor v3 hidden-service **seeding** (ADD_ONION) (§2, §4) | ✅ | `tor_control.zig` creates ephemeral v3 onion; `--tor-seed` path |
 | 3 | SOCKS5/5h + HTTP CONNECT proxy tunneling (§4) | ✅ | `proxy.zig` — fail-closed anonymity mode |
 | 4 | **Onion-only peer discovery / rendezvous** (§4) | ❌ | Spec requires onion rendezvous returning v3 seed endpoints. Tree has **none** — needs `rendezvous.zig` |
-| 5 | Nostr discovery via relays (§4 "replace clearnet") | ⛔ | `nostr.zig`, `relay.zig`, `peer_announce.zig`, `ws.zig` (13 files) dial **clearnet `wss://` relays**. Must be re-routed onion-only or removed |
-| 6 | Public trackers / DHT / uTP / LAN / clearnet webseed (§4 "disable") | ⛔ | `tracker.zig`, `udp_tracker.zig`, `dht.zig`, webseed in `session.zig` all active. Only disabled under `--proxy`. Spec: disable outside app too |
+| 5 | Nostr discovery via relays (§4 "replace clearnet") | ✅ | Onion-only (2026-12-11): relay defaults REMOVED, dial gate rejects non-`.onion` URLs, `nostr_config` fail-closed (`error.NoRelays`, no silent fallback), daemon/CLI surface structured errors — no clearnet egress path remains |
+| 6 | Public trackers / DHT / uTP / LAN / clearnet webseed (§4 "disable") | ⛔ | `tracker.zig`, `udp_tracker.zig`, `dht.zig`, webseed in `session.zig` all active. Only disabled under `--proxy`. Spec: disable outside app too. (DHT bootstrap nodes are gated behind `anonymized()` in `session.zig` — dead code on Tor routes) |
 | 7 | BitTorrent v2 / BEP 52 (§4) | ❌ | Only v1. (`v2` grep hits are `sqlite3_prepare_v2` + nostr tags, not BEP 52) |
 | 8 | HF 1:1 catalog: repo IDs, cards, revisions, paths (§3) | ❌ | 0 files reference catalog/HF. Needs `catalog.zig` + importer |
-| 9 | Canonical versioned manifests, domain separation (§3) | ❌ | 0 `manifest` hits. Needs manifest schema + signer |
+| 9 | Canonical versioned manifests, domain separation (§3) | ✅ | `manifest.zig` (2026-12-11): release manifest + run-profile record, bencode canonical bytes with domain tags (`carl/release-manifest/v1`, `carl/run-profile/v1`, `carl/run-profile-sign/v1`), BIP-340 signer, leak-safe two-phase decode, validators reject dup/case-fold/traversal/version issues; `onion.zig` discovery record (descriptor hash → seed onions). WSL2 suite 352/352 |
 | 10 | Run gate: resolve→cache→fetch→verify SHA-256→admit (§3) | ❌ | Not built. Current verify is per-piece SHA-1 only |
 | 11 | Qwencoin anchor + Merkle leaf→root proof (§3, §6) | ❌ | 0 `qwencoin`/`anchor`/`merkle` hits |
 | 12 | Signed worker offers + scheduling (§5) | ❌ | `worker` hits are DHT/mirror threads, not inference workers |
@@ -342,7 +342,7 @@ The spec's hard invariant: *"All runtime discovery, catalog assets, torrent traf
 ### Build status
 
 - **Linux (x86_64-musl):** ✅ **verified.** `zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl` → static ELF, 22 MB. Runs clean under WSL2 (Ubuntu-24.04); full CLI works.
-- **Tests:** ✅ **317/317 pass** under WSL2 native filesystem. (One `resume_data` mtime test fails only when run from `/mnt/c` — a 9P coarse-timestamp artifact, not a real bug; passes from native ext4.)
+- **Tests:** ✅ **352/352 pass** under WSL2 native filesystem (317 upstream baseline + onion-gate/manifest/run-profile/discovery-record tests). (One `resume_data` mtime test fails only when run from `/mnt/c` — a 9P coarse-timestamp artifact, not a real bug; passes from native ext4.)
 - **Windows native:** ⛔ blocked — 7 compile errors. Root cause: the connect helpers use raw POSIX libc (`std.c.socket`→`fcntl`→`connect`→`poll`→`getsockopt`), but on Windows `std.c.fd_t` is `HANDLE` while `std.c.socket()` returns `c_int`, and `posix.read`/`setsockopt`/`Sigaction`/`poll` are POSIX-only. Needs a Winsock2 compat layer (`src/windows_compat.zig` scaffolded, not yet wired in).
 - **Fast path:** cross-compile for Linux and run under WSL2 to validate the vertical slice while the Windows port lands.
 
