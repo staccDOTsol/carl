@@ -3,6 +3,7 @@ zig-cache/
 .zig-cache/
 
 .gitsigners
+.operator-keys/
 desktop/src-tauri/binaries/
 
 zig-pkg/

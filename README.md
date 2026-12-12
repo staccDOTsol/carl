@@ -290,6 +290,7 @@ Legend: ✅ hit · 🟡 partial · ❌ miss (not built) · ⛔ present but **vio
 | 3 | SOCKS5/5h + HTTP CONNECT proxy tunneling (§4) | ✅ | `proxy.zig` — fail-closed anonymity mode |
 | 4 | **Onion-only peer discovery / rendezvous** (§4) | ❌ | Spec requires onion rendezvous returning v3 seed endpoints. Tree has **none** — needs `rendezvous.zig` |
 | 5 | Nostr discovery via relays (§4 "replace clearnet") | ✅ | Onion-only (2026-12-11): relay defaults REMOVED, dial gate rejects non-`.onion` URLs, `nostr_config` fail-closed (`error.NoRelays`, no silent fallback), daemon/CLI surface structured errors — no clearnet egress path remains |
+| 5b | **Onion-only bootstrap**: ≥2 bundled bootstrap onion addresses + trust keys; user-supplied signed import without app update (§2, §4) | ✅ | `bootstrap.zig` (2026-12-12): canonical signed Bootstrap record (domain tag, BIP-340, strict key-order decode), bundled pinned root `bootstrap_default.btr` (2 onion rendezvous + trust key, `@embedFile`), trust-gated import (pinned signer, rollback protection, expiry) into `bootstrap.imported.btr` store with bundled fallback; CLI `bootstrap-show/import/gen`; relay resolution = relays config → active record. E2E-verified; suite 378/378 |
 | 6 | Public trackers / DHT / uTP / LAN / clearnet webseed (§4 "disable") | ⛔ | `tracker.zig`, `udp_tracker.zig`, `dht.zig`, webseed in `session.zig` all active. Only disabled under `--proxy`. Spec: disable outside app too. (DHT bootstrap nodes are gated behind `anonymized()` in `session.zig` — dead code on Tor routes) |
 | 7 | BitTorrent v2 / BEP 52 (§4) | ❌ | Only v1. (`v2` grep hits are `sqlite3_prepare_v2` + nostr tags, not BEP 52) |
 | 8 | HF 1:1 catalog: repo IDs, cards, revisions, paths (§3) | ❌ | 0 files reference catalog/HF. Needs `catalog.zig` + importer |
@@ -307,7 +308,7 @@ Legend: ✅ hit · 🟡 partial · ❌ miss (not built) · ⛔ present but **vio
 | 20 | Desktop targets: macOS/Windows/Linux x64+arm64 (§7) | 🟡 | Linux/macOS build; **Windows native blocked** (see below) |
 | 21 | iPhone demo + on-device Qwen4 gate (§7) | ❌ | Not started |
 
-**Tally: 3 ✅ · 2 🟡 · 16 ❌/⛔.** The transport primitives exist; the fleet (catalog, onion-only discovery, workers, receipts, payments, badges, UI) does not.
+**Tally: 4 ✅ · 2 🟡 · 16 ❌/⛔.** The transport primitives exist; the fleet (catalog, onion-only discovery, workers, receipts, payments, badges, UI) does not.
 
 ### What must change to satisfy onion-only (the correction)
 
