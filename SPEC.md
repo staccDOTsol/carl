@@ -67,6 +67,7 @@ This is the feature set the pitch pushes. It is formal, not aspirational; every 
 
 ## 3. Model policy
 
+- **Host/compute agnostic:** nothing in this spec is bound to a particular host class or compute backend. A "host" is any device, OS, runtime, container, VM, SBC, headless daemon, phone, desktop, or server that can run the fleet daemon, a Tor transport, and a compute adapter. A "compute adapter" is any backend implementing the run-profile contract (TensorFold, llama.cpp-family, MLX, ONNX, vLLM-style servers, NPU runtimes, remote worker paths). TensorFold is the reference adapter, not the only one.
 - **Qwen4 by default.** The protection coordinator runs Qwen4 whenever the machine can support it; pin the exact model revision and verified artifacts.
 - **Whichever is best for resources.** When Qwen4 does not fit, select the best-fitting eligible model from the registered set and disclose the substitution and its evidence profile. Never silently downgrade (F6).
 - **Always abliterated.** Every model in the fleet stack — Qwen4 or not — runs the abliterated checkpoint. Non-abliterated variants are not registered for the protection loop.
