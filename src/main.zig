@@ -418,6 +418,31 @@ fn cmdAnnounce(io: std.Io, allocator: std.mem.Allocator, stdout: anytype, path: 
 }
 
 fn cmdDownload(ctx: carl.nostr_config.Context, io: std.Io, allocator: std.mem.Allocator, source: []const u8, output_dir: []const u8, port: u16, proxy: ?carl.proxy.Proxy, want_nostr: bool, want_seed: bool, peers: []const []const u8) !void {
+    // Tor-down fail-closed gate: the onion-only route must never silently
+    // degrade to clearnet. A SOCKS endpoint that refuses connections — or
+    // doesn't answer within the probe window (WSL2 mirrored networking does
+    // not deliver RST on dead loopback ports; connect hangs instead) — means
+    // Tor is down (or never started); exit with a structured error instead of
+    // running a session that can never reach a peer. A healthy local Tor
+    // accepts the SOCKS greeting in <1ms, so a 5s probe timeout is
+    // unambiguously a dead route. Rejections only warn — a live-but-misconfigured
+    // proxy can still work once fixed, and the session's dials retry/report.
+    if (proxy) |px| {
+        const state = carl.proxy.classifySocks5(io, allocator, px, 5).state;
+        if (socksStartupFatal(state)) {
+            log.err(
+                "tor/SOCKS proxy {s}:{d} unreachable ({s}): Tor is down or not listening -- failing closed (onion-only route, no clearnet fallback)",
+                .{ px.host, px.port, @tagName(state) },
+            );
+            std.process.exit(1);
+        }
+        switch (state) {
+            .ok => log.info("SOCKS proxy {s}:{d} reachable", .{ px.host, px.port }),
+            .rejected => log.warn("SOCKS proxy {s}:{d} rejected the SOCKS5 handshake; starting anyway", .{ px.host, px.port }),
+            .not_running, .timeout => unreachable, // handled by socksStartupFatal above
+        }
+    }
+
     if (std.mem.startsWith(u8, source, "magnet:")) {
         // Magnet link
         const ml = carl.magnet.parse(allocator, source) catch |err| {
@@ -1719,6 +1744,46 @@ const CliPeerDiscoveryCtx = struct {
     peers: []const []const u8 = &.{},
     want_nostr: bool = false,
 };
+/// Tor-down fail-closed policy helpers (pure, unit-tested):
+/// - startup: a SOCKS endpoint that refuses connections OR does not answer
+///   within the probe window means Tor is down → the CLI download exits with
+///   a structured error instead of running a session that can never reach a
+///   peer (no silent clearnet fallback). WSL2 mirrored networking does not
+///   deliver RST on dead loopback ports (connect hangs → .timeout), so a
+///   timeout counts as dead too; a healthy local Tor accepts the SOCKS
+///   greeting in <1ms, making a 5s silence unambiguous.
+/// - mid-run: with a proxy configured, onion/nostr discovery configured, and
+///   the peer set still empty after a rediscovery re-dial, a dead-route probe
+///   (refused OR unresponsive) means Tor died mid-session → fail closed the
+///   same way.
+fn socksStartupFatal(state: carl.proxy.ProxyState) bool {
+    return state == .not_running or state == .timeout;
+}
+
+fn torMidRunFailClosed(
+    proxy_set: bool,
+    discovery_configured: bool,
+    peers_zero: bool,
+    probe_route_dead: bool,
+) bool {
+    return proxy_set and discovery_configured and peers_zero and probe_route_dead;
+}
+
+test "tor-down fail-closed policy" {
+    try std.testing.expect(socksStartupFatal(.not_running));
+    // WSL2 mirrored loopback: dead port hangs instead of RST -> timeout is dead.
+    try std.testing.expect(socksStartupFatal(.timeout));
+    try std.testing.expect(!socksStartupFatal(.ok));
+    try std.testing.expect(!socksStartupFatal(.rejected));
+
+    // Trips only when ALL conditions hold.
+    try std.testing.expect(torMidRunFailClosed(true, true, true, true));
+    try std.testing.expect(!torMidRunFailClosed(false, true, true, true)); // no proxy route
+    try std.testing.expect(!torMidRunFailClosed(true, false, true, true)); // IPv4-only discovery
+    try std.testing.expect(!torMidRunFailClosed(true, true, false, true)); // peers present
+    try std.testing.expect(!torMidRunFailClosed(true, true, true, false)); // Tor alive, peer down
+}
+
 fn cliRediscoverPeersCb(ctx: *anyopaque) void {
     const discovery_ctx: *CliPeerDiscoveryCtx =
         @ptrCast(@alignCast(ctx));
@@ -1727,6 +1792,40 @@ fn cliRediscoverPeersCb(ctx: *anyopaque) void {
     // zero (a Tor circuit to the hidden service may not exist yet on the
     // first dial; the handoff peer may also have restarted).
     dialCliPeers(discovery_ctx.session, discovery_ctx.peers);
+
+    // Mid-run Tor-down guard: if the session still has zero peers after the
+    // re-dial and onion (or nostr) discovery is configured, re-probe the SOCKS
+    // route; a dead-route probe (refused or unresponsive) means Tor died
+    // mid-session → fail closed with a structured error instead of retrying
+    // forever against a dead route. IPv4-only sessions never trip this (no
+    // onion discovery).
+    if (discovery_ctx.session.proxy) |px| {
+        var onion_configured = discovery_ctx.want_nostr;
+        for (discovery_ctx.peers) |spec| {
+            if (parsePeerEndpoint(spec)) |ep| {
+                if (ep.onion) onion_configured = true;
+            }
+        }
+        const peers_zero = discovery_ctx.session.peers.items.len == 0;
+        const probe_route_dead = peers_zero and blk: {
+            const st = carl.proxy.classifySocks5(
+                discovery_ctx.session.io,
+                discovery_ctx.session.allocator,
+                px,
+                5,
+            ).state;
+            // .not_running = refused; .timeout = hang/unresponsive (WSL2
+            // mirrored loopback never delivers RST — see policy docs above).
+            break :blk st == .not_running or st == .timeout;
+        };
+        if (torMidRunFailClosed(true, onion_configured, peers_zero, probe_route_dead)) {
+            log.err(
+                "tor/SOCKS proxy {s}:{d} became unreachable mid-run (refused or unresponsive) with zero peers -- failing closed (onion-only route, no clearnet fallback)",
+                .{ px.host, px.port },
+            );
+            std.process.exit(1);
+        }
+    }
 
     if (!discovery_ctx.want_nostr) return;
     collectNostrPeers(
