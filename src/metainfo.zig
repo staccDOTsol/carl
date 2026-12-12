@@ -868,6 +868,50 @@ test "torrent without announce succeeds with empty announce" {
     try std.testing.expectEqualStrings("", mi.announce);
 }
 
+test "parse hybrid v1+v2 torrent behaves as v1 (BEP 52 decision: docs/bep52-decision.md)" {
+    const allocator = std.testing.allocator;
+
+    // Hybrid torrent: v1 `pieces` present alongside a (minimal) v2 `file tree`.
+    // Carl parses and uses it as v1; `file tree` is ignored by the parser and
+    // simply rides along inside the raw info dict that feeds the v1 SHA-1
+    // info-hash. Keys are in bencode-sorted order.
+    const torrent =
+        "d8:announce35:http://tracker.example.com/announce" ++
+        "4:infod" ++
+        "9:file treed4:pathl8:test.txte5:treesdee" ++
+        "6:lengthi1024e" ++
+        "4:name8:test.txt" ++
+        "12:piece lengthi262144e" ++
+        "6:pieces20:AAAAAAAAAAAAAAAAAAAA" ++
+        "ee";
+
+    const mi = try parse(allocator, torrent);
+    defer mi.deinit(allocator);
+
+    // Parsed as v1: name/piece length/pieces all present, file tree ignored.
+    try std.testing.expectEqualStrings("test.txt", mi.name);
+    try std.testing.expectEqual(@as(u64, 262144), mi.piece_length);
+    try std.testing.expectEqual(@as(usize, 20), mi.pieces.len);
+    // v1 info-hash is over the RAW info dict (hybrid keys included) -- SHA-1, 20 bytes.
+    const hash = infoHash(mi.raw_info);
+    try std.testing.expectEqual(@as(usize, 20), hash.len);
+}
+
+test "parse v2-only torrent fails closed (no v1 `pieces` key -> MissingField)" {
+    const allocator = std.testing.allocator;
+
+    // v2-only torrent (BEP 52): `file tree` present, no `pieces`. Carl is
+    // v1-only by decision; this must fail closed, not half-parse.
+    const torrent =
+        "d4:infod" ++
+        "9:file treed4:pathl8:test.txte5:treesdee" ++
+        "4:name8:test.txt" ++
+        "12:piece lengthi262144e" ++
+        "ee";
+
+    try std.testing.expectError(error.MissingField, parse(allocator, torrent));
+}
+
 test "missing info rejects" {
     const allocator = std.testing.allocator;
     try std.testing.expectError(error.MissingField, parse(allocator, "d8:announce3:fooe"));
