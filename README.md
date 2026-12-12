@@ -2,6 +2,8 @@
 
 A BitTorrent client written in pure Zig. The BitTorrent core has zero Zig package dependencies; the optional Nostr integration vendors [libsecp256k1](https://github.com/bitcoin-core/secp256k1) (C) for BIP-340 Schnorr signatures.
 
+**This fork is the means layer for [Qwen4 Protection](https://github.com/staccDOTsol/qwen4-protection)** — install-and-forget defensive protection powered by a Qwen4 coordinator. The whole fork (transport, catalog, workers, verification) exists to distribute, resource, and audit the protection loop. See [SPEC.md](SPEC.md) for the merged end-to-end spec: failure modes first, the formal pitch feature set (same-Wi-Fi discovery, agent pivot, qwen defen / qwen attac CTAs, hit/miss ratios), and the delivery sequence.
+
 ## Features
 
 - **Full BitTorrent protocol** -- peer wire protocol, choking algorithm, rarest-first piece selection, endgame mode
