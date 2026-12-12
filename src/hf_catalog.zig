@@ -1162,6 +1162,72 @@ pub fn diffSnapshots(old: Snapshot, new: Snapshot, allocator: Allocator) Catalog
     };
 }
 
+// --- Redistribution availability gate (spec §3: deleted/restricted entries
+// are unavailable for NEW redistribution; freshness is reported, not inferred) ---
+
+/// Why a catalog entry is (or is not) available for new redistribution.
+/// Wire-stable strings: the run gate and CLI print these verbatim.
+pub const AVAIL_AVAILABLE = "available";
+pub const AVAIL_DELETED = "deleted"; // upstream 404/gone at snapshot time
+pub const AVAIL_RESTRICTED = "restricted"; // 401/403 at snapshot time
+pub const AVAIL_GATED = "gated"; // replicated, but gated upstream
+pub const AVAIL_PRIVATE = "private";
+pub const AVAIL_DISABLED = "disabled";
+pub const AVAIL_UNKNOWN = "unknown"; // replicated, metadata incomplete
+pub const AVAIL_NOT_COVERED = "not_covered"; // never requested/imported
+
+/// Verdict for one repo id against a stored snapshot. Borrowed strings only
+/// (points into `snap` or static literals); no allocation, no deinit.
+pub const Availability = struct {
+    repo: []const u8,
+    /// One of AVAIL_* constants.
+    state: []const u8,
+    /// True only when NEW redistribution is allowed (state == available).
+    redistributable: bool,
+    /// Machine detail: the missing/unknown reason, or "" when available.
+    detail: []const u8,
+};
+
+pub fn availability(snap: Snapshot, repo_id: []const u8) Availability {
+    // 1) Unknown-flag first (fail closed): a replicated repo can ALSO carry
+    //    an unknown flag (license/size incomplete) — the flag downgrades the
+    //    verdict even when status=public.
+    for (snap.unknown) |u| {
+        if (!std.mem.eql(u8, u.repo, repo_id)) continue;
+        return .{ .repo = u.repo, .state = AVAIL_UNKNOWN, .redistributable = false, .detail = u.reason };
+    }
+    // 2) Fully replicated repo: status decides.
+    for (snap.repos) |r| {
+        if (!std.mem.eql(u8, r.repo_id, repo_id)) continue;
+        if (std.mem.eql(u8, r.status, STATUS_PUBLIC) and r.license.len > 0) {
+            return .{ .repo = r.repo_id, .state = AVAIL_AVAILABLE, .redistributable = true, .detail = "" };
+        }
+        if (std.mem.eql(u8, r.status, STATUS_PUBLIC)) {
+            // public but license unknown → replicated, redistribution
+            // permission unconfirmed (spec: catalog inclusion is not
+            // permission to redistribute).
+            return .{ .repo = r.repo_id, .state = AVAIL_UNKNOWN, .redistributable = false, .detail = "license_unknown" };
+        }
+        const st = if (std.mem.eql(u8, r.status, STATUS_GATED)) AVAIL_GATED else if (std.mem.eql(u8, r.status, STATUS_PRIVATE))
+            AVAIL_PRIVATE
+        else if (std.mem.eql(u8, r.status, STATUS_DISABLED)) AVAIL_DISABLED else AVAIL_RESTRICTED;
+        return .{ .repo = r.repo_id, .state = st, .redistributable = false, .detail = r.status };
+    }
+    // 3) Missing entries carry the upstream reason.
+    for (snap.missing) |m| {
+        if (!std.mem.eql(u8, m.repo, repo_id)) continue;
+        const st = if (std.mem.eql(u8, m.reason, "http_404"))
+            AVAIL_DELETED
+        else if (std.mem.eql(u8, m.reason, "restricted_http_401") or std.mem.eql(u8, m.reason, "restricted_http_403"))
+            AVAIL_RESTRICTED
+        else
+            AVAIL_UNKNOWN;
+        return .{ .repo = m.repo, .state = st, .redistributable = false, .detail = m.reason };
+    }
+    // 4) Not in the snapshot at all: no coverage claim, no redistribution.
+    return .{ .repo = repo_id, .state = AVAIL_NOT_COVERED, .redistributable = false, .detail = "" };
+}
+
 // --- Tests ---
 
 fn testRepo(id: []const u8, rev: []const u8, status: []const u8, license: []const u8) RepoEntry {
@@ -1510,4 +1576,69 @@ test "store save/load round-trip" {
     const dir2 = try tmp2.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir2);
     try std.testing.expect((try loadLatest(std.testing.io, allocator, dir2)) == null);
+}
+
+test "availability gate: redistributable vs deleted/restricted/gated/unknown/not_covered" {
+    const snap = Snapshot{
+        .snapshot_time = 1234567890,
+        .complete = true,
+        .note = "",
+        .requested_repos = &.{ "org/pub", "org/nolic", "org/gated", "org/private", "org/disabled", "org/gone", "org/locked", "org/nometrics" },
+        .imported = 6,
+        .repos = &.{
+            testRepo("org/pub", "a" ** 40, STATUS_PUBLIC, "mit"),
+            testRepo("org/nolic", "b" ** 40, STATUS_PUBLIC, ""),
+            testRepo("org/gated", "c" ** 40, STATUS_GATED, "mit"),
+            testRepo("org/private", "d" ** 40, STATUS_PRIVATE, "mit"),
+            testRepo("org/disabled", "e" ** 40, STATUS_DISABLED, "mit"),
+            testRepo("org/nometrics", "f" ** 40, STATUS_PUBLIC, "apache-2.0"),
+        },
+        .missing = &.{
+            .{ .repo = "org/gone", .reason = "http_404" },
+            .{ .repo = "org/locked", .reason = "restricted_http_401" },
+        },
+        .unknown = &.{.{ .repo = "org/nometrics", .reason = "file_size_unknown" }},
+    };
+
+    // Public + license ⇒ the ONLY redistributable state.
+    const pub_v = availability(snap, "org/pub");
+    try std.testing.expectEqualStrings(AVAIL_AVAILABLE, pub_v.state);
+    try std.testing.expect(pub_v.redistributable);
+
+    // Public but license unknown ⇒ replicated, permission unconfirmed.
+    const nolic = availability(snap, "org/nolic");
+    try std.testing.expectEqualStrings(AVAIL_UNKNOWN, nolic.state);
+    try std.testing.expect(!nolic.redistributable);
+    try std.testing.expectEqualStrings("license_unknown", nolic.detail);
+
+    // Gated/private/disabled replicated entries ⇒ blocked, status as detail.
+    const gated_v = availability(snap, "org/gated");
+    try std.testing.expectEqualStrings(AVAIL_GATED, gated_v.state);
+    try std.testing.expect(!gated_v.redistributable);
+    const priv_v = availability(snap, "org/private");
+    try std.testing.expectEqualStrings(AVAIL_PRIVATE, priv_v.state);
+    try std.testing.expect(!priv_v.redistributable);
+    const dis_v = availability(snap, "org/disabled");
+    try std.testing.expectEqualStrings(AVAIL_DISABLED, dis_v.state);
+    try std.testing.expect(!dis_v.redistributable);
+
+    // Deleted (http_404) ⇒ deleted; restricted (401) ⇒ restricted.
+    const gone = availability(snap, "org/gone");
+    try std.testing.expectEqualStrings(AVAIL_DELETED, gone.state);
+    try std.testing.expect(!gone.redistributable);
+    try std.testing.expectEqualStrings("http_404", gone.detail);
+    const locked = availability(snap, "org/locked");
+    try std.testing.expectEqualStrings(AVAIL_RESTRICTED, locked.state);
+    try std.testing.expect(!locked.redistributable);
+
+    // Unknown-flagged replicated repo ⇒ conservative unknown, reason kept.
+    const nm = availability(snap, "org/nometrics");
+    try std.testing.expectEqualStrings(AVAIL_UNKNOWN, nm.state);
+    try std.testing.expect(!nm.redistributable);
+    try std.testing.expectEqualStrings("file_size_unknown", nm.detail);
+
+    // Never requested ⇒ not_covered (no coverage claim, no redistribution).
+    const nc = availability(snap, "org/never");
+    try std.testing.expectEqualStrings(AVAIL_NOT_COVERED, nc.state);
+    try std.testing.expect(!nc.redistributable);
 }

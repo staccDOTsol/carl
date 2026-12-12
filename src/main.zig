@@ -209,6 +209,8 @@ pub fn main(init: std.process.Init) !void {
         try cmdHfDiff(init.io, allocator, stdout, args[2..]);
     } else if (std.mem.eql(u8, command, "hf-show")) {
         try cmdHfShow(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "hf-avail")) {
+        try cmdHfAvail(init.io, allocator, stdout, args[2..]);
     } else {
         log.err("unknown command: {s}", .{command});
         std.process.exit(1);
@@ -321,6 +323,15 @@ fn printUsage(io: std.Io) void {
         \\  hf-show [--store dir]
         \\           print the stored snapshot summary (time, coverage,
         \\           complete/note, missing/unknown, per-repo lines).
+        \\  hf-avail <repo-id>... [--store dir]
+        \\           redistribution availability gate (spec §3): per-repo
+        \\           verdict against the stored snapshot — available |
+        \\           deleted | restricted | gated | private | disabled |
+        \\           unknown | not_covered — with snapshot freshness
+        \\           (snapshot_time, age, complete). Only `available`
+        \\           permits NEW redistribution; already-reseeded bytes are
+        \\           not recalled. Exit 0 if every queried repo is
+        \\           available, else 3 (run-gate consumable).
         \\  daemon [--port p] [--bt-port p] [--route direct|proxy|tor|i2p] [--socks url]
         \\         [--i2p-sam host:port] [--download-dir d] [--token tok] [--parent-pid pid]
         \\         [--tor-control host:port] [--tor-cookie path] [--tor-onion-port p]
@@ -2656,6 +2667,60 @@ fn cmdHfShow(io: std.Io, allocator: std.mem.Allocator, stdout: anytype, args: []
     };
     defer snap.deinit(allocator);
     try printSnapSummary(io, stdout, snap, store);
+}
+
+fn cmdHfAvail(io: std.Io, allocator: std.mem.Allocator, stdout: anytype, args: []const [:0]const u8) !void {
+    var f = try parseHfFlags(allocator, args);
+    defer f.repos.deinit(allocator);
+    if (f.repos.items.len == 0) {
+        log.err("usage: carl hf-avail <repo-id>... [--store dir]", .{});
+        std.process.exit(1);
+    }
+    const store = f.store orelse try defaultHfStore(allocator);
+    const snap = (try carl.hf_catalog.loadLatest(io, allocator, store)) orelse {
+        log.err("no stored snapshot in '{s}' — run hf-import first", .{store});
+        std.process.exit(1);
+    };
+    defer snap.deinit(allocator);
+
+    // Freshness is REPORTED, never inferred: snapshot_time + age + the
+    // complete flag's note. hf-diff remains the live-upstream comparison.
+    const now_s: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+    const age = if (now_s >= snap.snapshot_time) now_s - snap.snapshot_time else 0;
+    try stdout.print(
+        \\freshness: snapshot_time={d} age_s={d} complete={} note={s} store={s}
+        \\
+    , .{
+        snap.snapshot_time,
+        age,
+        snap.complete,
+        if (snap.note.len > 0) snap.note else "-",
+        store,
+    });
+
+    var all_available = true;
+    for (f.repos.items) |repo_id| {
+        const v = carl.hf_catalog.availability(snap, repo_id);
+        all_available = all_available and v.redistributable;
+        try stdout.print(
+            "AVAIL    {s} state={s} redistributable={} detail={s}\n",
+            .{ v.repo, v.state, v.redistributable, if (v.detail.len > 0) v.detail else "-" },
+        );
+        if (!v.redistributable) {
+            // Spec §3: blocked for NEW redistribution; bytes already reseeded
+            // are NOT recalled — say so explicitly.
+            try stdout.print(
+                "       ^ unavailable for new redistribution (already-reseeded bytes are not recalled)\n",
+                .{},
+            );
+        }
+    }
+    if (!all_available) {
+        // MUST flush before process.exit — exit skips the caller's deferred
+        // flush and the verdicts would be lost (buffered writer).
+        try stdout.flush();
+        std.process.exit(3);
+    }
 }
 
 fn parseUnsignedFlag(extra_args: []const [:0]const u8, flag: []const u8, default: u32) u32 {
