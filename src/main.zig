@@ -211,6 +211,14 @@ pub fn main(init: std.process.Init) !void {
         try cmdHfShow(init.io, allocator, stdout, args[2..]);
     } else if (std.mem.eql(u8, command, "hf-avail")) {
         try cmdHfAvail(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "anchor-root")) {
+        try cmdAnchorRoot(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "anchor-proof")) {
+        try cmdAnchorProof(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "anchor-record")) {
+        try cmdAnchorRecord(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "anchor-check")) {
+        try cmdAnchorCheck(init.io, allocator, stdout, args[2..]);
     } else {
         log.err("unknown command: {s}", .{command});
         std.process.exit(1);
@@ -332,6 +340,26 @@ fn printUsage(io: std.Io) void {
         \\           permits NEW redistribution; already-reseeded bytes are
         \\           not recalled. Exit 0 if every queried repo is
         \\           available, else 3 (run-gate consumable).
+        \\  anchor-root <manifest.btr>... [--network mainnet|regtest]
+        \\           build the Qwencoin batch commitment: domain-separated
+        \\           leaves (SHA-256 of each canonical manifest digest),
+        \\           sorted/deduped Merkle tree, batch root + on-chain
+        \\           payload (CARLB1||SHA-256(domain||net||count||root)).
+        \\  anchor-proof <manifest.btr>... --index N --out FILE
+        \\           leaf→anchor inclusion proof for sorted leaf index N,
+        \\           written as a bencode proof file.
+        \\  anchor-record --root HEX --leaves N --network S --block-ref N
+        \\           --block-id HEX --anchored-at N --required-depth N
+        \\           --sk <file|64hex> --out FILE
+        \\           build+sign an anchor record (sig key excluded from the
+        \\           signing bytes; strict canonical wire format).
+        \\  anchor-check <record.btr> <proof.btr> --head-height N
+        \\           [--block-at-record HEX] [--manifest manifest.btr]
+        \\           separately validated inclusion status (spec §3/§6):
+        \\           confirmed | pending | stale | reorged | invalid_proof |
+        \\           leaf_not_included | invalid_record. Exit 0 iff
+        \\           confirmed (the ONLY admissible state — a hash on chain
+        \\           is never sufficient by itself).
         \\  daemon [--port p] [--bt-port p] [--route direct|proxy|tor|i2p] [--socks url]
         \\         [--i2p-sam host:port] [--download-dir d] [--token tok] [--parent-pid pid]
         \\         [--tor-control host:port] [--tor-cookie path] [--tor-onion-port p]
@@ -2091,6 +2119,13 @@ fn hexOut(key: *const [32]u8) [64]u8 {
     return out;
 }
 
+/// Hex-encode arbitrary-length bytes (e.g. 64-byte signatures). Caller owns.
+fn hexOutN(bytes: []const u8, allocator: std.mem.Allocator) []u8 {
+    const out = allocator.alloc(u8, bytes.len * 2) catch std.process.exit(1);
+    _ = carl.secp.toHex(bytes, out);
+    return out;
+}
+
 /// `carl mirror <init|publish|serve>` — the signed-mirror operator surface
 /// (spec §2/§3): initialize a store from a manifest, publish new revisions,
 /// and serve the store over loopback HTTP.
@@ -2721,6 +2756,342 @@ fn cmdHfAvail(io: std.Io, allocator: std.mem.Allocator, stdout: anytype, args: [
         try stdout.flush();
         std.process.exit(3);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Qwencoin anchor commands (spec §3 + §6 badge 1)
+// ---------------------------------------------------------------------------
+
+/// Flags whose values must not be mistaken for positional args.
+const anchor_value_flags = [_][]const u8{
+    "--index",           "--out",      "--head-height",
+    "--block-at-record", "--manifest", "--network",
+    "--sk",              "--root",     "--leaves",
+    "--block-ref",       "--block-id", "--anchored-at",
+    "--required-depth",
+};
+
+fn anchorPositional(allocator: std.mem.Allocator, args: []const [:0]const u8) ![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer list.deinit(allocator);
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (a.len > 1 and a[0] == '-') {
+            for (anchor_value_flags) |vf| {
+                if (std.mem.eql(u8, a, vf)) {
+                    i += 1; // consume the flag's value
+                    break;
+                }
+            }
+            continue;
+        }
+        try list.append(allocator, a);
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+fn readAnchorFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8, what: []const u8) []const u8 {
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(8 << 20)) catch |err| {
+        log.err("anchor: cannot read {s} '{s}': {}", .{ what, path, err });
+        std.process.exit(1);
+    };
+    return data;
+}
+
+fn writeAnchorFile(io: std.Io, path: []const u8, data: []const u8) void {
+    var file = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true }) catch |err| {
+        log.err("anchor: cannot write '{s}': {}", .{ path, err });
+        std.process.exit(1);
+    };
+    defer file.close(io);
+    file.writeStreamingAll(io, data) catch {
+        log.err("anchor: cannot write '{s}'", .{path});
+        std.process.exit(1);
+    };
+}
+
+/// Read manifest files, decode, return canonical digests + free the raw bytes.
+fn anchorManifestDigests(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    paths: []const []const u8,
+) !struct { digs: [][32]u8, raw: [][]const u8 } {
+    var raw = std.ArrayList([]const u8).empty;
+    errdefer {
+        for (raw.items) |b| allocator.free(b);
+        raw.deinit(allocator);
+    }
+    for (paths) |p| {
+        try raw.append(allocator, readAnchorFile(io, allocator, p, "manifest"));
+    }
+    const digs = try carl.anchor.manifestDigests(allocator, raw.items);
+    return .{ .digs = digs, .raw = raw.items };
+}
+
+fn cmdAnchorRoot(io: std.Io, allocator: std.mem.Allocator, stdout: anytype, args: []const [:0]const u8) !void {
+    const positional = try anchorPositional(allocator, args);
+    defer allocator.free(positional);
+    if (positional.len == 0) {
+        log.err("usage: carl anchor-root <manifest.btr>... [--network mainnet|regtest]", .{});
+        std.process.exit(1);
+    }
+    const net_s = parseFlag(args, "--network") orelse "mainnet";
+    const net_byte: u8 = if (std.mem.eql(u8, net_s, "mainnet"))
+        carl.anchor.NETWORK_MAINNET
+    else if (std.mem.eql(u8, net_s, "regtest"))
+        carl.anchor.NETWORK_REGTEST
+    else {
+        log.err("anchor-root: --network must be mainnet|regtest", .{});
+        std.process.exit(1);
+    };
+
+    const md = try anchorManifestDigests(io, allocator, positional);
+    defer {
+        for (md.raw) |b| allocator.free(@constCast(b));
+        allocator.free(md.raw);
+        allocator.free(md.digs);
+    }
+    var batch = try carl.anchor.buildBatch(allocator, md.digs);
+    defer batch.deinit(allocator);
+
+    for (positional, md.digs) |p, d| {
+        const h = hexOut(&d);
+        try stdout.print("manifest: {s} digest={s}\n", .{ p, &h });
+    }
+    try stdout.print("leaves ({d}, sorted):\n", .{batch.leaf_count});
+    for (batch.leaves, 0..) |l, i| {
+        const h = hexOut(&l);
+        try stdout.print("  [{d}] {s}\n", .{ i, &h });
+    }
+    const root_h = hexOut(&batch.root);
+    try stdout.print("root: {s}\n", .{&root_h});
+    try stdout.print("leaf_count: {d}\n", .{batch.leaf_count});
+    const payload = carl.anchor.onChainPayload(batch.root, batch.leaf_count, net_byte);
+    const payload_hex = hexOut(&payload);
+    try stdout.print("payload: {s}{s}\n", .{ carl.anchor.PAYLOAD_MAGIC, &payload_hex });
+    try stdout.flush();
+}
+
+fn cmdAnchorProof(io: std.Io, allocator: std.mem.Allocator, stdout: anytype, args: []const [:0]const u8) !void {
+    const positional = try anchorPositional(allocator, args);
+    defer allocator.free(positional);
+    if (positional.len == 0) {
+        log.err("usage: carl anchor-proof <manifest.btr>... --index N --out FILE", .{});
+        std.process.exit(1);
+    }
+    const index_s = parseFlag(args, "--index") orelse {
+        log.err("anchor-proof: --index required", .{});
+        std.process.exit(1);
+    };
+    const out_path = parseFlag(args, "--out") orelse {
+        log.err("anchor-proof: --out required", .{});
+        std.process.exit(1);
+    };
+    const index = std.fmt.parseUnsigned(u32, index_s, 10) catch {
+        log.err("anchor-proof: --index is not a number", .{});
+        std.process.exit(1);
+    };
+
+    const md = try anchorManifestDigests(io, allocator, positional);
+    defer {
+        for (md.raw) |b| allocator.free(@constCast(b));
+        allocator.free(md.raw);
+        allocator.free(md.digs);
+    }
+    var batch = try carl.anchor.buildBatch(allocator, md.digs);
+    defer batch.deinit(allocator);
+
+    var proof = carl.anchor.proofAt(allocator, batch, index) catch |err| {
+        log.err("anchor-proof: bad --index {d}: {}", .{ index, err });
+        std.process.exit(1);
+    };
+    defer proof.deinit(allocator);
+
+    const wire = try carl.anchor.proofToBencode(allocator, proof);
+    defer allocator.free(wire);
+    writeAnchorFile(io, out_path, wire);
+
+    const leaf_h = hexOut(&proof.leaf_digest);
+    const root_h = hexOut(&batch.root);
+    try stdout.print("leaf_index: {d}\n", .{proof.leaf_index});
+    try stdout.print("leaf_digest: {s}\n", .{&leaf_h});
+    try stdout.print("root: {s}\n", .{&root_h});
+    try stdout.print("wrote {s} ({d} bytes)\n", .{ out_path, wire.len });
+    try stdout.flush();
+}
+
+fn cmdAnchorRecord(io: std.Io, allocator: std.mem.Allocator, stdout: anytype, args: []const [:0]const u8) !void {
+    const required = [_][]const u8{ "--root", "--leaves", "--network", "--block-ref", "--block-id", "--anchored-at", "--required-depth", "--sk", "--out" };
+    for (required) |f| {
+        if (parseFlag(args, f) == null) {
+            log.err("anchor-record: {s} required (see carl --help)", .{f});
+            std.process.exit(1);
+        }
+    }
+    var root: [32]u8 = undefined;
+    if (!hexToArr(&root, parseFlag(args, "--root").?)) {
+        log.err("anchor-record: --root is not 64 lowercase hex chars", .{});
+        std.process.exit(1);
+    }
+    var block_id: [32]u8 = undefined;
+    if (!hexToArr(&block_id, parseFlag(args, "--block-id").?)) {
+        log.err("anchor-record: --block-id is not 64 lowercase hex chars", .{});
+        std.process.exit(1);
+    }
+    const leaf_count = std.fmt.parseUnsigned(u32, parseFlag(args, "--leaves").?, 10) catch {
+        log.err("anchor-record: --leaves is not a number", .{});
+        std.process.exit(1);
+    };
+    const block_ref = std.fmt.parseUnsigned(u64, parseFlag(args, "--block-ref").?, 10) catch {
+        log.err("anchor-record: --block-ref is not a number", .{});
+        std.process.exit(1);
+    };
+    const anchored_at = std.fmt.parseInt(i64, parseFlag(args, "--anchored-at").?, 10) catch {
+        log.err("anchor-record: --anchored-at is not a number", .{});
+        std.process.exit(1);
+    };
+    const required_depth = std.fmt.parseUnsigned(u64, parseFlag(args, "--required-depth").?, 10) catch {
+        log.err("anchor-record: --required-depth is not a number", .{});
+        std.process.exit(1);
+    };
+    const sk = try parseMirrorSk(io, allocator, parseFlag(args, "--sk").?);
+
+    var rec = carl.anchor.Record{
+        .network = try allocator.dupe(u8, parseFlag(args, "--network").?),
+        .block_ref = block_ref,
+        .block_id = block_id,
+        .anchored_at = anchored_at,
+        .required_depth = required_depth,
+        .batch_root = root,
+        .leaf_count = leaf_count,
+        .signer = try carl.secp.publicKeyFromSecret(sk),
+        .signature = [_]u8{0} ** 64,
+    };
+    errdefer rec.deinit(allocator);
+    carl.anchor.validateRecord(rec) catch {
+        log.err("anchor-record: record failed structural validation", .{});
+        std.process.exit(1);
+    };
+    try carl.anchor.signRecord(allocator, &rec, sk);
+    const wire = try carl.anchor.canonicalBytes(allocator, rec);
+    defer allocator.free(wire);
+    writeAnchorFile(io, parseFlag(args, "--out").?, wire);
+
+    const signer_hex = try keyHex(rec.signer, allocator);
+    defer allocator.free(signer_hex);
+    const sig_hex = hexOutN(&rec.signature, allocator);
+    defer allocator.free(sig_hex);
+    const root_hex = hexOut(&rec.batch_root);
+    try stdout.print(
+        \\wrote anchor record to {s} ({d} bytes)
+        \\network:      {s}
+        \\block_ref:    {d}
+        \\required_depth: {d}
+        \\anchored_at:  {d}
+        \\leaf_count:   {d}
+        \\root:         {s}
+        \\signer:       {s}
+        \\signature:    {s}
+        \\
+    , .{
+        parseFlag(args, "--out").?, wire.len,        rec.network,    rec.block_ref,
+        rec.required_depth,         rec.anchored_at, rec.leaf_count, &root_hex,
+        signer_hex,                 sig_hex,
+    });
+    try stdout.flush();
+}
+
+fn cmdAnchorCheck(io: std.Io, allocator: std.mem.Allocator, stdout: anytype, args: []const [:0]const u8) !void {
+    const positional = try anchorPositional(allocator, args);
+    defer allocator.free(positional);
+    if (positional.len != 2) {
+        log.err("usage: carl anchor-check <record.btr> <proof.btr> --head-height N [--block-at-record HEX] [--manifest manifest.btr]", .{});
+        std.process.exit(1);
+    }
+    const head_s = parseFlag(args, "--head-height") orelse {
+        log.err("anchor-check: --head-height required (chain observation)", .{});
+        std.process.exit(1);
+    };
+    const head_height = std.fmt.parseUnsigned(u64, head_s, 10) catch {
+        log.err("anchor-check: --head-height is not a number", .{});
+        std.process.exit(1);
+    };
+    var block_at_record: ?[32]u8 = null;
+    if (parseFlag(args, "--block-at-record")) |bar_s| {
+        var bid: [32]u8 = undefined;
+        if (!hexToArr(&bid, bar_s)) {
+            log.err("anchor-check: --block-at-record is not 64 lowercase hex chars", .{});
+            std.process.exit(1);
+        }
+        block_at_record = bid;
+    }
+
+    const rec_bytes = readAnchorFile(io, allocator, positional[0], "anchor record");
+    defer allocator.free(rec_bytes);
+    const rec = carl.anchor.decodeRecord(allocator, rec_bytes) catch |err| {
+        log.err("anchor-check: bad record '{s}': {}", .{ positional[0], err });
+        std.process.exit(1);
+    };
+    defer rec.deinit(allocator);
+
+    const proof_bytes = readAnchorFile(io, allocator, positional[1], "proof");
+    defer allocator.free(proof_bytes);
+    var proof = carl.anchor.proofFromBencode(allocator, proof_bytes) catch |err| {
+        log.err("anchor-check: bad proof '{s}': {}", .{ positional[1], err });
+        std.process.exit(1);
+    };
+    defer proof.deinit(allocator);
+
+    var manifest_published_at: ?i64 = null;
+    if (parseFlag(args, "--manifest")) |mp| {
+        const mb = readAnchorFile(io, allocator, mp, "manifest");
+        defer allocator.free(mb);
+        var m = carl.manifest.decode(allocator, mb) catch |err| {
+            log.err("anchor-check: bad manifest '{s}': {}", .{ mp, err });
+            std.process.exit(1);
+        };
+        manifest_published_at = m.published_at;
+        m.deinit(allocator);
+    }
+
+    const sig_ok = carl.anchor.verifyRecordSignature(allocator, rec) catch false;
+    const state = carl.anchor.classify(.{
+        .record = rec,
+        .proof = proof,
+        .observation = .{ .head_height = head_height, .block_at_record = block_at_record },
+        .record_signature_valid = sig_ok,
+        .manifest_published_at = manifest_published_at,
+    });
+
+    const root_hex = hexOut(&rec.batch_root);
+    const leaf_hex = hexOut(&proof.leaf_digest);
+    try stdout.print(
+        \\record:   network={s} block_ref={d} required_depth={d} anchored_at={d} leaf_count={d} root={s} signature={}
+        \\proof:    leaf_index={d} steps={d} leaf_digest={s}
+        \\state:    {s} admissible={}
+        \\
+    , .{
+        rec.network,     rec.block_ref,    rec.required_depth,
+        rec.anchored_at, rec.leaf_count,   &root_hex,
+        sig_ok,          proof.leaf_index, proof.steps.len,
+        &leaf_hex,       @tagName(state),  carl.anchor.admissible(state),
+    });
+    if (!carl.anchor.admissible(state)) {
+        try stdout.print(
+            "^ not selectable: only `confirmed` is admissible (a hash on chain is never sufficient by itself)\n",
+            .{},
+        );
+    }
+    // MUST flush before process.exit (buffered writer).
+    try stdout.flush();
+    std.process.exit(if (carl.anchor.admissible(state)) 0 else 3);
+}
+
+fn hexToArr(out: *[32]u8, s: []const u8) bool {
+    if (s.len != 64) return false;
+    carl.secp.fromHex(s, out) catch return false;
+    return true;
 }
 
 fn parseUnsignedFlag(extra_args: []const [:0]const u8, flag: []const u8, default: u32) u32 {

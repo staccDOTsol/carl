@@ -40,6 +40,7 @@ pub const onion = @import("onion.zig");
 pub const manifest = @import("manifest.zig");
 pub const json = @import("json.zig");
 pub const hf_catalog = @import("hf_catalog.zig");
+pub const anchor = @import("anchor.zig");
 
 test {
     _ = bencode;
@@ -83,5 +84,6 @@ test {
     _ = bootstrap;
     _ = json;
     _ = hf_catalog;
+    _ = anchor;
     _ = @import("integration_test.zig");
 }
