@@ -115,7 +115,11 @@ pub fn addOnion(
         ) catch return error.CommandFailed;
     sendCommand(io, stream, cmd) catch return error.CommandFailed;
 
-    const reply = readReplyAlloc(io, allocator, stream) catch return error.InvalidResponse;
+    const reply = readReplyAlloc(io, allocator, stream) catch |e| {
+        log.err("ADD_ONION reply read failed: {} (cmd was: {s})", .{ e, cmd });
+        return e;
+    };
+    log.debug("ADD_ONION raw reply: {s}", .{reply});
     defer allocator.free(reply);
 
     const service_id = parseServiceId(allocator, reply) catch return error.InvalidResponse;

@@ -867,11 +867,13 @@ pub const Session = struct {
                 .{ @tagName(px.scheme), px.host, px.port },
             );
             // With DHT and UDP trackers off, an HTTP/HTTPS tracker is the only
-            // peer source left. Warn loudly if the torrent has none, otherwise
-            // the session polls forever with nothing to discover.
-            if (!self.hasProxyUsableTracker()) {
+            // peer source left. Warn loudly if the torrent has none AND no
+            // other peer source exists (no explicit --peer handoff, no
+            // discovery callback), otherwise the session polls forever with
+            // nothing to discover.
+            if (!self.hasProxyUsableTracker() and self.peers.items.len == 0 and self.peer_discovery == null) {
                 log.warn(
-                    "no proxy-usable peer source: DHT and UDP trackers are disabled and this torrent has no http(s):// tracker. No peers can be found -- add an http(s):// tracker or run without --proxy.",
+                    "no proxy-usable peer source: DHT and UDP trackers are disabled and this torrent has no http(s):// tracker. No peers can be found -- add an http(s):// tracker, pass --peer host:port, or run without --proxy.",
                     .{},
                 );
             }

@@ -55,7 +55,7 @@ pub fn main(init: std.process.Init) !void {
         try cmdAnnounce(init.io, allocator, stdout, args[2], parseProxy(args[3..]));
     } else if (std.mem.eql(u8, command, "download")) {
         if (args.len < 3) {
-            log.err("usage: carl download <source> [--output-dir <dir>] [--port <port>]", .{});
+            log.err("usage: carl download <source> [--output-dir <dir>] [--port <port>] [--peer host:port]...", .{});
             std.process.exit(1);
         }
         // Reassemble magnet URIs that the shell may have split on '&'.
@@ -95,10 +95,24 @@ pub fn main(init: std.process.Init) !void {
         const port = parsePort(args[3..]);
         const want_nostr = parseFlagPresent(args[3..], "--nostr");
         const want_seed = parseFlagPresent(args[3..], "--seed");
-        try cmdDownload(nostr_ctx, init.io, allocator, source, output_dir, port, parseProxy(args[3..]), want_nostr, want_seed);
+        // Explicit peer handoff (repeatable `--peer host:port`): dial peers
+        // directly with no tracker/DHT/discovery needed — the fixture E2E
+        // route and the operator handoff route. `.onion` hosts dial through
+        // --proxy (SOCKS5 with remote DNS).
+        var cli_peers: std.ArrayList([]const u8) = .empty;
+        defer cli_peers.deinit(allocator);
+        {
+            var i: usize = 0;
+            while (i + 1 < args[3..].len) : (i += 1) {
+                if (std.mem.eql(u8, args[3 + i], "--peer")) {
+                    try cli_peers.append(allocator, args[3 + i + 1]);
+                }
+            }
+        }
+        try cmdDownload(nostr_ctx, init.io, allocator, source, output_dir, port, parseProxy(args[3..]), want_nostr, want_seed, cli_peers.items);
     } else if (std.mem.eql(u8, command, "seed")) {
         if (args.len < 3) {
-            log.err("usage: carl seed <file.torrent> [data-dir] [--port p] [--nostr] [--external-ip ip] [--tor-seed] [--tor-control addr] [--tor-cookie path] [--tor-onion-port p] [--tor-socks url] [--i2p-seed] [--i2p-sam host:port] [--description \"...\"]", .{});
+            log.err("usage: carl seed <file.torrent> [data-dir] [--port p] [--nostr] [--external-ip ip] [--tor-seed] [--tor-control addr] [--tor-cookie path] [--tor-key path] [--tor-onion-port p] [--tor-socks url] [--i2p-seed] [--i2p-sam host:port] [--description \"...\"]", .{});
             std.process.exit(1);
         }
         // data-dir is optional: when omitted (next arg is a flag or absent),
@@ -125,6 +139,7 @@ pub fn main(init: std.process.Init) !void {
         const tor_cookie = parseFlag(flag_args, "--tor-cookie");
         const tor_onion_port: u16 = parsePortFlag(flag_args, "--tor-onion-port", 80);
         const tor_socks_url = parseFlag(flag_args, "--tor-socks") orelse "socks5h://127.0.0.1:9050";
+        const tor_key_path = parseFlag(flag_args, "--tor-key");
         const i2p_seed = parseFlagPresent(flag_args, "--i2p-seed");
         const i2p_sam_addr = parseFlag(flag_args, "--i2p-sam") orelse "127.0.0.1:7656";
         try cmdSeed(nostr_ctx, init.io, allocator, args[2], data_dir, port, parseProxy(flag_args), want_nostr, tor_seed, i2p_seed, i2p_sam_addr, external_ip, description, .{
@@ -132,6 +147,7 @@ pub fn main(init: std.process.Init) !void {
             .cookie_path = tor_cookie,
             .onion_port = tor_onion_port,
             .socks_url = tor_socks_url,
+            .key_path = tor_key_path,
         });
     } else if (std.mem.eql(u8, command, "create")) {
         if (args.len < 3) {
@@ -200,12 +216,16 @@ fn printUsage(io: std.Io) void {
         \\commands:
         \\  info <file.torrent>                              show torrent metadata
         \\  announce <file.torrent> [--proxy url]            query tracker for peers
-        \\  download <source> [--output-dir d] [--port p] [--proxy url] [--nostr] [--seed]
+        \\  download <source> [--output-dir d] [--port p] [--proxy url] [--nostr] [--seed] [--peer host:port]
         \\           source: file.torrent, magnet:?..., or http(s):// URL
         \\           --output-dir: defaults to the carl work dir (see below)
         \\           --nostr: also subscribe to nostr peer-announce events
         \\           --seed: keep seeding after the download completes
         \\                   (default: exit once the download is done)
+        \\           --peer: explicit peer handoff, repeatable; IPv4 dialed
+        \\                   directly, .onion dialed via --proxy (no tracker/
+        \\                   DHT/discovery needed); re-dialed on the
+        \\                   periodic zero-peer discovery tick
         \\  seed <file.torrent> [data-dir] [--port p] [--proxy url] [--nostr] [--external-ip <ip>]
         \\           [--tor-seed] [--tor-control host:port] [--tor-cookie path]
         \\           [--tor-onion-port p] [--tor-socks url]
@@ -213,9 +233,15 @@ fn printUsage(io: std.Io) void {
         \\           data-dir: defaults to the carl work dir (see below)
         \\           --nostr: publish NIP-35 torrent event + peer-announce
         \\           --external-ip: public IPv4 for peer-announce (classic seeding)
-        \\           --tor-seed: hidden service via Tor ControlPort; requires --nostr
-        \\           --i2p-seed: inbound I2P seed via SAM (stable .b32.i2p); requires
-        \\                       --nostr. SAM bridge from --i2p-sam (default 127.0.0.1:7656)
+        \\           --tor-seed: hidden service via Tor ControlPort; the
+        \\                       .onion endpoint is logged for `--peer`
+        \\                       handoffs; add --nostr to also publish it
+        \\           --tor-key:  persist the v3 key blob to a file; the .onion
+        \\                       address stays stable across seed restarts
+        \\                       (created on first run if missing)
+        \\           --i2p-seed: inbound I2P seed via SAM (stable .b32.i2p);
+        \\                       add --nostr to publish it. SAM bridge from
+        \\                       --i2p-sam (default 127.0.0.1:7656)
         \\  create <file-or-dir> [-o out.torrent] [-t tracker]... [--comment "..."] [--piece-length bytes]
         \\           build a .torrent from a file or directory (multi-file).
         \\           -t may repeat; trackers are optional (Nostr/DHT discovery).
@@ -391,7 +417,7 @@ fn cmdAnnounce(io: std.Io, allocator: std.mem.Allocator, stdout: anytype, path: 
     }
 }
 
-fn cmdDownload(ctx: carl.nostr_config.Context, io: std.Io, allocator: std.mem.Allocator, source: []const u8, output_dir: []const u8, port: u16, proxy: ?carl.proxy.Proxy, want_nostr: bool, want_seed: bool) !void {
+fn cmdDownload(ctx: carl.nostr_config.Context, io: std.Io, allocator: std.mem.Allocator, source: []const u8, output_dir: []const u8, port: u16, proxy: ?carl.proxy.Proxy, want_nostr: bool, want_seed: bool, peers: []const []const u8) !void {
     if (std.mem.startsWith(u8, source, "magnet:")) {
         // Magnet link
         const ml = carl.magnet.parse(allocator, source) catch |err| {
@@ -538,20 +564,28 @@ fn cmdDownload(ctx: carl.nostr_config.Context, io: std.Io, allocator: std.mem.Al
         var discovery_ctx: CliPeerDiscoveryCtx = .{
             .session = &session,
             .nostr_ctx = ctx,
+            .peers = peers,
+            .want_nostr = want_nostr,
         };
 
-        if (want_nostr) {
+        if (want_nostr or peers.len > 0) {
             session.setPeerDiscovery(
                 &discovery_ctx,
                 cliRediscoverPeersCb,
             );
 
-            collectNostrPeers(
-                ctx,
-                allocator,
-                ml.info_hash,
-                &session,
-            );
+            // Dial explicit --peer handoffs first; the discovery callback
+            // re-dials them whenever the peer list drops back to zero.
+            dialCliPeers(&session, peers);
+
+            if (want_nostr) {
+                collectNostrPeers(
+                    ctx,
+                    allocator,
+                    ml.info_hash,
+                    &session,
+                );
+            }
         }
         session.run() catch |err| {
             log.err("session failed: {}", .{err});
@@ -571,12 +605,12 @@ fn cmdDownload(ctx: carl.nostr_config.Context, io: std.Io, allocator: std.mem.Al
             std.process.exit(1);
         };
         defer mi.deinit(allocator);
-        startDownload(io, ctx, allocator, mi, output_dir, port, proxy, want_nostr, want_seed);
+        startDownload(io, ctx, allocator, mi, output_dir, port, proxy, want_nostr, want_seed, peers);
     } else {
         // File path
         const mi = readTorrent(io, allocator, source);
         defer mi.deinit(allocator);
-        startDownload(io, ctx, allocator, mi, output_dir, port, proxy, want_nostr, want_seed);
+        startDownload(io, ctx, allocator, mi, output_dir, port, proxy, want_nostr, want_seed, peers);
     }
 }
 
@@ -590,6 +624,7 @@ fn startDownload(
     proxy: ?carl.proxy.Proxy,
     want_nostr: bool,
     want_seed: bool,
+    peers: []const []const u8,
 ) void {
     std.Io.Dir.cwd().createDirPath(io, output_dir) catch {};
     var session = carl.session.Session.init(io, ctx, allocator, mi, output_dir, .download, port, proxy, .any, false, null, false) catch |err| {
@@ -598,10 +633,20 @@ fn startDownload(
     };
     session.seed_after_complete = want_seed;
     defer session.deinit();
-    if (want_nostr) {
+    if (want_nostr or peers.len > 0) {
         const info_hash = carl.metainfo.infoHash(mi.raw_info);
-        session.setPeerDiscovery(&session, cliRediscoverPeersCb);
-        collectNostrPeers(ctx, allocator, info_hash, &session);
+        var discovery_ctx: CliPeerDiscoveryCtx = .{
+            .session = &session,
+            .nostr_ctx = ctx,
+            .peers = peers,
+            .want_nostr = want_nostr,
+        };
+        session.setPeerDiscovery(&discovery_ctx, cliRediscoverPeersCb);
+        // Dial explicit --peer handoffs first; the discovery callback re-dials
+        // them whenever the peer list drops back to zero. (The old code passed
+        // `&session` as the callback ctx — a type confusion — fixed here.)
+        dialCliPeers(&session, peers);
+        if (want_nostr) collectNostrPeers(ctx, allocator, info_hash, &session);
     }
     session.run() catch |err| {
         log.err("session failed: {}", .{err});
@@ -654,6 +699,10 @@ const TorSeedOptions = struct {
     cookie_path: ?[]const u8,
     onion_port: u16,
     socks_url: []const u8,
+    /// Path to a persisted v3 key blob (`ED25519-V3:...`). Re-creating the
+    /// service with it keeps the .onion address stable across restarts; a
+    /// missing file is created with the freshly generated key on first run.
+    key_path: ?[]const u8 = null,
 };
 
 fn cmdSeed(
@@ -679,10 +728,6 @@ fn cmdSeed(
     const hidden_seed = tor_seed or i2p_seed; // an anonymity-network seed
     if (hidden_seed and proxy != null) {
         log.err("--tor-seed/--i2p-seed and --proxy are mutually exclusive on seed", .{});
-        std.process.exit(1);
-    }
-    if (hidden_seed and !want_nostr) {
-        log.err("--tor-seed/--i2p-seed requires --nostr (the address is published over Nostr)", .{});
         std.process.exit(1);
     }
     if (hidden_seed and external_ip != null) {
@@ -756,31 +801,78 @@ fn cmdSeed(
     else
         null;
 
-    if (want_nostr) {
+    // Hidden seeds create their address regardless of --nostr: with --nostr
+    // it is published to relays; without it the address is only logged
+    // (handoff E2E / operator-dialed seeds dial it via `--peer`).
+    if (want_nostr or tor_seed or i2p_seed) {
         if (tor_seed) {
+            // --tor-key persistence: an existing key file re-creates the
+            // hidden service with the SAME .onion address across restarts;
+            // a fresh service writes its key blob there for the next run.
+            var key_blob: ?[]const u8 = null;
+            if (tor_opts.key_path) |kp| {
+                if (std.Io.Dir.cwd().readFileAlloc(io, kp, allocator, .limited(4096))) |raw| {
+                    // dupe BEFORE freeing: `trimmed` points inside `raw`.
+                    const trimmed = std.mem.trimEnd(u8, raw, " \t\r\n");
+                    const copy = try allocator.dupe(u8, trimmed);
+                    allocator.free(raw);
+                    if (copy.len > 0) key_blob = copy;
+                } else |err| {
+                    if (err != error.FileNotFound) {
+                        log.warn("--tor-key '{s}' unreadable ({}); generating a fresh key", .{ kp, err });
+                    }
+                }
+            }
+            errdefer if (key_blob) |kb| allocator.free(kb);
             hidden = carl.tor_control.addOnion(io, allocator, .{
                 .home = ctx.home,
                 .control_addr = tor_opts.control_addr,
                 .cookie_path = tor_opts.cookie_path,
                 .local_port = port,
                 .onion_port = tor_opts.onion_port,
+                .existing_key = key_blob,
             }) catch |err| {
                 log.err("tor hidden service setup failed: {}", .{err});
                 std.process.exit(1);
             };
-            carl.seeding.publish(ctx, allocator, mi, carl.metainfo.infoHash(mi.raw_info), .{
-                .onion = .{ .host = hidden.?.onion_host, .port = hidden.?.onion_port },
-            }, description, nostr_proxy) catch |err| {
-                log.warn("nostr publish failed: {} (continuing seed)", .{err});
-            };
+            if (tor_opts.key_path) |kp| {
+                if (key_blob == null) {
+                    if (hidden.?.private_key) |pk| {
+                        if (std.Io.Dir.cwd().createFile(io, kp, .{ .truncate = true })) |kf| {
+                            defer kf.close(io);
+                            kf.writeStreamingAll(io, pk) catch {};
+                            kf.writeStreamingAll(io, "\n") catch {};
+                            log.info("tor hidden-service key persisted to {s}", .{kp});
+                        } else |err| {
+                            log.warn("--tor-key '{s}' not written ({}); the .onion address will change on restart", .{ kp, err });
+                        }
+                    }
+                } else {
+                    allocator.free(key_blob.?);
+                    key_blob = null;
+                }
+            }
+            log.info(
+                "tor seed endpoint {s}:{d} (leechers: --proxy {s} --peer {s}:{d})",
+                .{ hidden.?.onion_host, hidden.?.onion_port, tor_opts.socks_url, hidden.?.onion_host, hidden.?.onion_port },
+            );
+            if (want_nostr) {
+                carl.seeding.publish(ctx, allocator, mi, carl.metainfo.infoHash(mi.raw_info), .{
+                    .onion = .{ .host = hidden.?.onion_host, .port = hidden.?.onion_port },
+                }, description, nostr_proxy) catch |err| {
+                    log.warn("nostr publish failed: {} (continuing seed)", .{err});
+                };
+            }
         } else if (i2p_seed) {
             // Port 0 = the destination's default I2CP port; the STREAM FORWARD
             // delivers every inbound stream for the session regardless.
-            carl.seeding.publish(ctx, allocator, mi, carl.metainfo.infoHash(mi.raw_info), .{
-                .i2p = .{ .host = &i2p_host_buf, .port = 0 },
-            }, description, null) catch |err| {
-                log.warn("nostr publish failed: {} (continuing seed)", .{err});
-            };
+            if (want_nostr) {
+                carl.seeding.publish(ctx, allocator, mi, carl.metainfo.infoHash(mi.raw_info), .{
+                    .i2p = .{ .host = &i2p_host_buf, .port = 0 },
+                }, description, null) catch |err| {
+                    log.warn("nostr publish failed: {} (continuing seed)", .{err});
+                };
+            }
         } else {
             const ip = parseIpv4(external_ip.?) orelse {
                 log.err("invalid --external-ip: {s}", .{external_ip.?});
@@ -1624,17 +1716,88 @@ fn fetchNip35Entry(
 const CliPeerDiscoveryCtx = struct {
     session: *carl.session.Session,
     nostr_ctx: carl.nostr_config.Context,
+    peers: []const []const u8 = &.{},
+    want_nostr: bool = false,
 };
 fn cliRediscoverPeersCb(ctx: *anyopaque) void {
     const discovery_ctx: *CliPeerDiscoveryCtx =
         @ptrCast(@alignCast(ctx));
 
+    // Re-dial explicit --peer handoffs whenever the peer list dropped to
+    // zero (a Tor circuit to the hidden service may not exist yet on the
+    // first dial; the handoff peer may also have restarted).
+    dialCliPeers(discovery_ctx.session, discovery_ctx.peers);
+
+    if (!discovery_ctx.want_nostr) return;
     collectNostrPeers(
         discovery_ctx.nostr_ctx,
         discovery_ctx.session.allocator,
         discovery_ctx.session.info_hash,
         discovery_ctx.session,
     );
+}
+
+/// Split a `host:port` peer argument. Accepts IPv4 dotted quads and `.onion`
+/// hostnames; anything else is rejected (the CLI never resolves names
+/// locally — onion hosts are handed to the SOCKS proxy for remote lookup).
+fn parsePeerEndpoint(spec: []const u8) ?struct { host: []const u8, port: u16, onion: bool } {
+    const colon = std.mem.lastIndexOfScalar(u8, spec, ':') orelse return null;
+    const host = spec[0..colon];
+    if (host.len == 0) return null;
+    const port = std.fmt.parseUnsigned(u16, spec[colon + 1 ..], 10) catch return null;
+    const onion = std.mem.endsWith(u8, host, ".onion");
+    if (!onion and parseIpv4(host) == null) return null;
+    return .{ .host = host, .port = port, .onion = onion };
+}
+
+/// Dial every explicitly configured `--peer` handoff. IPv4 peers are dialed
+/// directly; `.onion` peers go through the session proxy (SOCKS5 with remote
+/// DNS). Failed dials are logged and skipped — the peer-discovery callback
+/// retries them on its interval while the session has zero peers.
+fn dialCliPeers(session: *carl.session.Session, peers: []const []const u8) void {
+    for (peers) |spec| {
+        const ep = parsePeerEndpoint(spec) orelse {
+            log.err("--peer '{s}' is not a valid host:port (IPv4 or .onion)", .{spec});
+            continue;
+        };
+        if (ep.onion) {
+            if (session.proxy == null) {
+                log.err("--peer '{s}' is an onion host; --proxy socks5h://... is required", .{spec});
+                continue;
+            }
+            session.connectOnionPeer(ep.host, ep.port) catch |err| {
+                log.err("--peer {s} dial failed: {}", .{ spec, err });
+                continue;
+            };
+        } else {
+            const ip = parseIpv4(ep.host).?; // validated by parsePeerEndpoint
+            const addr: std.Io.net.IpAddress = .{
+                .ip4 = .{ .bytes = ip, .port = ep.port },
+            };
+            session.connectDirectPeer(addr) catch |err| {
+                log.err("--peer {s} dial failed: {}", .{ spec, err });
+                continue;
+            };
+        }
+        log.info("--peer {s} dialed", .{spec});
+    }
+}
+
+test "parsePeerEndpoint: IPv4, onion, and rejects" {
+    const ok4 = parsePeerEndpoint("127.0.0.1:6881").?;
+    try std.testing.expectEqualStrings("127.0.0.1", ok4.host);
+    try std.testing.expectEqual(@as(u16, 6881), ok4.port);
+    try std.testing.expect(!ok4.onion);
+
+    const onion = parsePeerEndpoint("ukmpbaihxyz.onion:80").?;
+    try std.testing.expect(onion.onion);
+    try std.testing.expectEqual(@as(u16, 80), onion.port);
+
+    // Rejects: no port, bad port, non-IPv4 non-onion host, empty host.
+    try std.testing.expect(parsePeerEndpoint("127.0.0.1") == null);
+    try std.testing.expect(parsePeerEndpoint("127.0.0.1:99999") == null);
+    try std.testing.expect(parsePeerEndpoint("example.com:80") == null);
+    try std.testing.expect(parsePeerEndpoint(":80") == null);
 }
 
 fn collectNostrPeers(
@@ -1760,7 +1923,6 @@ fn keyHex(key: carl.secp.PublicKey, allocator: std.mem.Allocator) ![]u8 {
 
 /// Collect every occurrence of `flag` and its value (parseFlag only returns
 /// the first). Caller owns the slice (values borrow extra_args).
-
 /// Parse --sk: either a 64-char lowercase hex key or a path to a key file
 /// (whose contents are trimmed and hex-decoded). Exits 1 on bad input.
 fn parseMirrorSk(io: std.Io, allocator: std.mem.Allocator, s: []const u8) !carl.secp.SecretKey {
