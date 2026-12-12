@@ -175,6 +175,16 @@ pub fn main(init: std.process.Init) !void {
         try cmdWhoami(nostr_ctx, allocator, stdout);
     } else if (std.mem.eql(u8, command, "daemon")) {
         try cmdDaemon(init.io, nostr_ctx, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "bootstrap-show")) {
+        try cmdBootstrapShow(nostr_ctx, allocator, stdout);
+    } else if (std.mem.eql(u8, command, "bootstrap-import")) {
+        if (args.len < 3) {
+            log.err("usage: carl bootstrap-import <record.btr>", .{});
+            std.process.exit(1);
+        }
+        try cmdBootstrapImport(nostr_ctx, allocator, stdout, args[2]);
+    } else if (std.mem.eql(u8, command, "bootstrap-gen")) {
+        try cmdBootstrapGen(init.io, allocator, stdout, args[2..]);
     } else {
         log.err("unknown command: {s}", .{command});
         std.process.exit(1);
@@ -233,6 +243,16 @@ fn printUsage(io: std.Io) void {
         \\           publisher seeds but is not dialable.
         \\  nostr-keygen                                     generate a fresh nostr key
         \\  whoami                                           print the configured identity's npub
+        \\  bootstrap-show                                   show the active onion bootstrap record
+        \\           (relays, signer, trust keys, expiry, source: bundled|imported)
+        \\  bootstrap-import <record.btr>                    import a signed bootstrap record
+        \\           (trust-gated: signer must be pinned by the active record; no app update)
+        \\  bootstrap-gen [--relay <v3.onion>]... [--sk <hex> | --sk-out <file>]
+        \\         [--trust-key <hex>]... [--trust-sk-out <file>]
+        \\         [--expires-in-days <n>] [--out <record.btr>]
+        \\           sign a new bootstrap record (operator tool: rotations and
+        \\           user-supplied bootstraps). Generates missing keys and writes
+        \\           their secrets to the --*-out files (0600); keep them safe.
         \\  daemon [--port p] [--bt-port p] [--route direct|proxy|tor|i2p] [--socks url]
         \\         [--i2p-sam host:port] [--download-dir d] [--token tok] [--parent-pid pid]
         \\         [--tor-control host:port] [--tor-cookie path] [--tor-onion-port p]
@@ -911,15 +931,12 @@ fn cmdSearch(
         arr[0] = r;
         relay_urls = arr;
     } else {
-        relay_urls = carl.nostr_config.readRelays(ctx, allocator) catch |err| switch (err) {
-            error.NoRelays => {
-                log.err("no onion relays configured; discovery is onion-only. Add at least one ws://<v3>.onion relay to ~/.config/carl/relays (or pass --relay ws://<v3>.onion). Bundled bootstrap onion relays arrive with the Stage 1 onion-bootstrap task.", .{});
-                std.process.exit(1);
-            },
-            else => {
-                log.err("could not read relay config: {}", .{err});
-                std.process.exit(1);
-            },
+        // Relay resolution chain: explicit relays config file first, then the
+        // active onion bootstrap record (imported store, else the bundled
+        // pinned root). No clearnet fallback exists anywhere in the chain.
+        relay_urls = carl.bootstrap.relayUrls(ctx, allocator) catch |err| {
+            log.err("could not resolve onion relays (config + bootstrap record): {}", .{err});
+            std.process.exit(1);
         };
         relays_owned = true;
     }
@@ -1535,7 +1552,7 @@ fn fetchNip35Entry(
         .limit = 20,
     };
 
-    const relay_urls = carl.nostr_config.readRelays(ctx, allocator) catch return null;
+    const relay_urls = carl.bootstrap.relayUrls(ctx, allocator) catch return null;
     defer carl.nostr_config.freeRelays(allocator, relay_urls);
 
     var best: ?carl.nip35.TorrentEntry = null;
@@ -1611,10 +1628,7 @@ fn collectNostrPeers(
     var ih_hex: [40]u8 = undefined;
     carl.secp.toHex(&info_hash, &ih_hex);
 
-    const relay_urls = carl.nostr_config.readRelays(
-        nostr_ctx,
-        allocator,
-    ) catch return;
+    const relay_urls = carl.bootstrap.relayUrls(nostr_ctx, allocator) catch return;
     defer carl.nostr_config.freeRelays(allocator, relay_urls);
 
     var values_arr = [_][]const u8{&ih_hex};
@@ -1711,6 +1725,260 @@ fn parseIpv4(s: []const u8) ?[4]u8 {
     const v = std.fmt.parseUnsigned(u8, s[start..], 10) catch return null;
     result[3] = v;
     return result;
+}
+
+// -------------------------------------------------------------------------
+// `carl bootstrap-show` / `bootstrap-import` / `bootstrap-gen` — onion-only
+// bootstrap record management (spec §2/§4): the bundled pinned root, signed
+// rotation imports without an app update, and the operator tool that mints
+// new records.
+// -------------------------------------------------------------------------
+
+fn keyHex(key: carl.secp.PublicKey, allocator: std.mem.Allocator) ![]u8 {
+    var out: [64]u8 = undefined;
+    carl.secp.toHex(&key, &out);
+    return allocator.dupe(u8, &out);
+}
+
+/// Collect every occurrence of `flag` and its value (parseFlag only returns
+/// the first). Caller owns the slice (values borrow extra_args).
+fn parseFlagAll(
+    extra_args: []const [:0]const u8,
+    flag: []const u8,
+    allocator: std.mem.Allocator,
+) ![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer list.deinit(allocator);
+    var i: usize = 0;
+    while (i + 1 < extra_args.len) : (i += 1) {
+        if (std.mem.eql(u8, extra_args[i], flag)) {
+            try list.append(allocator, extra_args[i + 1]);
+            i += 1; // skip the value so it can't be re-read as a flag
+        }
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+/// Write a secret key as 64 hex chars + newline, 0600.
+fn writeSecretHexFile(io: std.Io, path: []const u8, sk: carl.secp.SecretKey) !void {
+    var hex: [64]u8 = undefined;
+    carl.secp.toHex(&sk, &hex);
+    const perms: std.Io.File.Permissions = @enumFromInt(0o600);
+    var file = try std.Io.Dir.cwd().createFile(io, path, .{
+        .truncate = true,
+        .permissions = perms,
+    });
+    defer file.close(io);
+    try file.writeStreamingAll(io, &hex);
+    try file.writeStreamingAll(io, "\n");
+}
+
+fn cmdBootstrapShow(
+    ctx: carl.nostr_config.Context,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+) !void {
+    const active = carl.bootstrap.loadActive(ctx, allocator) catch |err| {
+        log.err("cannot load bootstrap record: {} (embedded root broken — rebuild carl)", .{err});
+        std.process.exit(1);
+    };
+    defer active.record.deinit(allocator);
+    const b = active.record;
+
+    const signer_hex = try keyHex(b.signer, allocator);
+    defer allocator.free(signer_hex);
+
+    try stdout.print("source:       {s}\n", .{@tagName(active.source)});
+    try stdout.print("version:      {d}\n", .{b.version});
+    try stdout.print("published_at: {d}\n", .{b.published_at});
+    try stdout.print("expires_at:   {d}\n", .{b.expires_at});
+    try stdout.print("signer:       {s}\n", .{signer_hex});
+    for (b.trust_keys) |tk| {
+        const tk_hex = try keyHex(tk, allocator);
+        defer allocator.free(tk_hex);
+        try stdout.print("trust_key:    {s}\n", .{tk_hex});
+    }
+    const sig_ok = try carl.bootstrap.verifySignature(b, allocator);
+    try stdout.print("signature:    {s}\n", .{if (sig_ok) "valid" else "INVALID"});
+    try stdout.print("relays ({d}):\n", .{b.relays.len});
+    for (b.relays) |r| {
+        try stdout.print("  ws://{s}\n", .{r});
+    }
+}
+
+fn cmdBootstrapImport(
+    ctx: carl.nostr_config.Context,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    path: []const u8,
+) !void {
+    const now: i64 = @intCast(std.Io.Clock.real.now(ctx.io).toSeconds());
+    const imported = carl.bootstrap.importFile(ctx, allocator, path, now) catch |err| {
+        const msg = switch (err) {
+            error.UnknownSigner => "signer is not pinned by the active bootstrap record — refusing import",
+            error.Expired => "record has expired (expires_at <= now)",
+            error.Regression => "record is not newer than the active one (rollback protection) — refusing import",
+            error.BadSignature => "signature does not verify",
+            error.TooFewRelays => "record has fewer than 2 relays",
+            error.InvalidRelay => "record contains a non-v3-onion relay endpoint",
+            error.DuplicateRelay => "record contains duplicate relays",
+            error.TooFewTrustKeys => "record pins no trust keys",
+            error.ZeroTrustKey, error.ZeroSigner, error.ZeroSignature => "record contains a zero key/signature",
+            error.UnsupportedVersion => "unsupported bootstrap version",
+            error.InvalidTimeRange => "record's expires_at is not after published_at",
+            error.BadDomainTag, error.BadStructure, error.BadKeyOrder, error.BadField => "record is not a valid carl bootstrap record",
+            else => "import failed",
+        };
+        log.err("bootstrap import rejected ({s}): {s}", .{ @errorName(err), msg });
+        std.process.exit(1);
+    };
+    defer imported.deinit(allocator);
+
+    try stdout.print("imported bootstrap record from '{s}'\n", .{path});
+    try stdout.print("published_at: {d}\n", .{imported.published_at});
+    try stdout.print("expires_at:   {d}\n", .{imported.expires_at});
+    try stdout.print("relays ({d}):\n", .{imported.relays.len});
+    for (imported.relays) |r| {
+        try stdout.print("  ws://{s}\n", .{r});
+    }
+    try stdout.print("new relays are active immediately (no app update needed)\n", .{});
+}
+
+fn cmdBootstrapGen(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    // ---- relays ----
+    const relay_args = try parseFlagAll(extra_args, "--relay", allocator);
+    defer allocator.free(relay_args);
+    if (relay_args.len < carl.bootstrap.MIN_RELAYS) {
+        log.err("bootstrap-gen: need at least {d} --relay <v3.onion> endpoints (have {d})", .{
+            carl.bootstrap.MIN_RELAYS, relay_args.len,
+        });
+        std.process.exit(1);
+    }
+    for (relay_args) |r| {
+        if (!carl.onion.isValidV3Endpoint(r)) {
+            log.err("bootstrap-gen: '{s}' is not a valid v3 onion endpoint", .{r});
+            std.process.exit(1);
+        }
+    }
+
+    // ---- signer key ----
+    var sk: carl.secp.SecretKey = undefined;
+    if (parseFlag(extra_args, "--sk")) |sk_hex| {
+        if (sk_hex.len != 64) {
+            log.err("bootstrap-gen: --sk must be 64 hex chars", .{});
+            std.process.exit(1);
+        }
+        carl.secp.fromHex(sk_hex, &sk) catch {
+            log.err("bootstrap-gen: --sk is not valid hex", .{});
+            std.process.exit(1);
+        };
+    } else if (parseFlag(extra_args, "--sk-out")) |sk_out| {
+        sk = carl.secp.generateSecretKey() catch {
+            log.err("bootstrap-gen: key generation failed", .{});
+            std.process.exit(1);
+        };
+        try writeSecretHexFile(io, sk_out, sk);
+        log.info("generated signer key; secret written to {s} (0600) — it signs future rotations, keep it safe", .{sk_out});
+    } else {
+        log.err("bootstrap-gen: need --sk <64-hex> or --sk-out <file>", .{});
+        std.process.exit(1);
+    }
+    const signer = carl.secp.publicKeyFromSecret(sk) catch {
+        log.err("bootstrap-gen: invalid signer secret key", .{});
+        std.process.exit(1);
+    };
+
+    // ---- trust keys ----
+    var trust_pks: std.ArrayList(carl.secp.PublicKey) = .empty;
+    defer trust_pks.deinit(allocator);
+    const tk_args = try parseFlagAll(extra_args, "--trust-key", allocator);
+    defer allocator.free(tk_args);
+    for (tk_args) |h| {
+        if (h.len != 64) {
+            log.err("bootstrap-gen: --trust-key must be 64 hex chars", .{});
+            std.process.exit(1);
+        }
+        var pk: carl.secp.PublicKey = undefined;
+        carl.secp.fromHex(h, &pk) catch {
+            log.err("bootstrap-gen: --trust-key '{s}' is not valid hex", .{h});
+            std.process.exit(1);
+        };
+        try trust_pks.append(allocator, pk);
+    }
+    if (parseFlag(extra_args, "--trust-sk-out")) |tsk_out| {
+        const tsk = carl.secp.generateSecretKey() catch {
+            log.err("bootstrap-gen: trust key generation failed", .{});
+            std.process.exit(1);
+        };
+        const tpk = carl.secp.publicKeyFromSecret(tsk) catch {
+            log.err("bootstrap-gen: invalid generated trust key", .{});
+            std.process.exit(1);
+        };
+        try writeSecretHexFile(io, tsk_out, tsk);
+        try trust_pks.append(allocator, tpk);
+        log.info("generated trust key; secret written to {s} (0600) — it can sign future rotations, keep it safe", .{tsk_out});
+    }
+    if (trust_pks.items.len == 0) {
+        log.err("bootstrap-gen: need at least one --trust-key <hex> or --trust-sk-out <file>", .{});
+        std.process.exit(1);
+    }
+
+    // ---- expiry + output ----
+    const days = std.fmt.parseUnsigned(u32, parseFlag(extra_args, "--expires-in-days") orelse "365", 10) catch {
+        log.err("bootstrap-gen: --expires-in-days must be a number", .{});
+        std.process.exit(1);
+    };
+    const out_path = parseFlag(extra_args, "--out") orelse "bootstrap.btr";
+
+    const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+    // parseFlagAll entries borrow argv — deep-copy so the record owns its
+    // relay strings (Bootstrap.deinit frees them).
+    const relay_slice = try allocator.dupe([]const u8, relay_args);
+    errdefer allocator.free(relay_slice);
+    for (relay_args, 0..) |r, i| {
+        relay_slice[i] = try allocator.dupe(u8, r);
+    }
+    var b: carl.bootstrap.Bootstrap = .{
+        .version = carl.bootstrap.BOOTSTRAP_VERSION,
+        .published_at = now,
+        .expires_at = now + @as(i64, @intCast(days)) * 86_400,
+        .relays = relay_slice,
+        .trust_keys = try trust_pks.toOwnedSlice(allocator),
+        .signer = signer,
+        .signature = [_]u8{0} ** 64,
+    };
+    defer b.deinit(allocator);
+
+    b.signature = try carl.bootstrap.sign(b, allocator, sk);
+    try carl.bootstrap.validate(b);
+    const wire = try carl.bootstrap.encode(b, allocator);
+    defer allocator.free(wire);
+
+    var file = try std.Io.Dir.cwd().createFile(io, out_path, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, wire);
+
+    const signer_hex = try keyHex(signer, allocator);
+    defer allocator.free(signer_hex);
+    try stdout.print("wrote bootstrap record to {s} ({d} bytes)\n", .{ out_path, wire.len });
+    try stdout.print("published_at: {d}\n", .{b.published_at});
+    try stdout.print("expires_at:   {d}\n", .{b.expires_at});
+    try stdout.print("signer:       {s}\n", .{signer_hex});
+    for (b.trust_keys) |tk| {
+        const tk_hex = try keyHex(tk, allocator);
+        defer allocator.free(tk_hex);
+        try stdout.print("trust_key:    {s}\n", .{tk_hex});
+    }
+    try stdout.print("relays ({d}):\n", .{b.relays.len});
+    for (b.relays) |r| {
+        try stdout.print("  ws://{s}\n", .{r});
+    }
+    try stdout.print("\nimport elsewhere with: carl bootstrap-import {s}\n", .{out_path});
 }
 
 fn parseFlag(extra_args: []const [:0]const u8, flag: []const u8) ?[]const u8 {

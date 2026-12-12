@@ -19,6 +19,7 @@ const session_mod = @import("session.zig");
 const metainfo = @import("metainfo.zig");
 const api = @import("api.zig");
 const nostr_config = @import("nostr_config.zig");
+const bootstrap = @import("bootstrap.zig");
 const proxy_mod = @import("proxy.zig");
 const i2p_sam = @import("i2p_sam.zig");
 const relay_mod = @import("relay.zig");
@@ -147,20 +148,14 @@ pub const Daemon = struct {
     }
 
     /// Snapshot current relay health into `arena`. Before the first probe lands,
-    /// falls back to the configured list (state "configured"). With no onion
-    /// relays configured (error.NoRelays), returns an empty list — the UI
-    /// shows "no relays configured" instead of failing closed.
+    /// falls back to the configured list (state "configured"). The bundled
+    /// bootstrap root guarantees ≥2 onion relays, so "no relays" only shows
+    /// when resolution itself fails (broken embedded root).
     fn healthSnapshot(self: *Daemon, arena: Allocator) ![]api.Relay {
         self.health_mutex.lockUncancelable(self.manager.io);
         defer self.health_mutex.unlock(self.manager.io);
         if (self.health.len == 0) {
-            const urls = nostr_config.readRelays(
-                self.manager.nostr_ctx,
-                arena,
-            ) catch |err| switch (err) {
-                error.NoRelays => return &.{},
-                else => return err,
-            };
+            const urls = bootstrap.relayUrls(self.manager.nostr_ctx, arena) catch return &.{};
             const out = try arena.alloc(api.Relay, urls.len);
             for (urls, 0..) |url, i| {
                 out[i] = .{ .url = url, .state = "configured", .net = relayNet(url), .events = 0 };
@@ -305,7 +300,7 @@ pub const Daemon = struct {
     /// proxy is set (otherwise they're unreachable by definition).
     fn probeRelays(self: *Daemon) void {
         const a = self.allocator;
-        const urls = nostr_config.readRelays(self.manager.nostr_ctx, a) catch return;
+        const urls = bootstrap.relayUrls(self.manager.nostr_ctx, a) catch return;
         defer nostr_config.freeRelays(a, urls);
 
         var proxy: ?proxy_mod.Proxy = null;
@@ -579,15 +574,9 @@ const Conn = struct {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const aa = arena.allocator();
-        // Onion-only build: NoRelays is a valid state (no onion relays configured
-        // yet). Return an empty list; the UI shows "no relays" rather than failing.
-        const relays = nostr_config.readRelays(
-            self.daemon.manager.nostr_ctx,
-            aa,
-        ) catch |err| switch (err) {
-            error.NoRelays => &.{},
-            else => return err,
-        };
+        // Bootstrap root guarantees ≥2 onion relays; an empty list here only
+        // means resolution itself failed (broken embedded root).
+        const relays = bootstrap.relayUrls(self.daemon.manager.nostr_ctx, aa) catch &.{};
         var j = api.Json.init(aa);
         try api.writeSettings(&j, self.daemon.manager.settings(relays));
         try self.sendJson(.ok, j.buf.items);
@@ -938,14 +927,9 @@ const Conn = struct {
                 }
             }
         }
-        // Onion-only build: NoRelays is valid (no onion relays configured yet).
-        const relays = nostr_config.readRelays(
-            self.daemon.manager.nostr_ctx,
-            aa,
-        ) catch |err| switch (err) {
-            error.NoRelays => &.{},
-            else => return err,
-        };
+        // Bootstrap root guarantees ≥2 onion relays; empty only if resolution
+        // itself failed (broken embedded root).
+        const relays = bootstrap.relayUrls(self.daemon.manager.nostr_ctx, aa) catch &.{};
         var j = api.Json.init(aa);
         try api.writeSettings(&j, self.daemon.manager.settings(relays));
         try self.sendJson(.ok, j.buf.items);

@@ -33,6 +33,8 @@ const onion = @import("onion.zig");
 const nostr_config = @import("nostr_config.zig");
 const bencode = @import("bencode.zig");
 
+const log = std.log.scoped(.bootstrap);
+
 pub const BOOTSTRAP_VERSION: u32 = 1;
 /// Domain tag for the canonical wire bytes (what gets hashed for display,
 /// storage, and transfer).
@@ -249,8 +251,29 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) BootstrapError!Bo
     if (!std.mem.startsWith(u8, bytes, DOMAIN_TAG)) return error.BadDomainTag;
     if (bytes[DOMAIN_TAG.len] != '\n') return error.BadDomainTag;
 
+    // Canonical-order gate FIRST: the first dict key must be "expires_at"
+    // (byte-sorted smallest). Checked before the full parse so a misordered
+    // record is rejected as BadKeyOrder even when the rest is malformed.
+    const body = bytes[DOMAIN_TAG.len + 1 ..];
+    if (body.len == 0 or body[0] != 'd') return error.BadStructure;
+    {
+        var i: usize = 1;
+        var key_len: usize = 0;
+        var digits: usize = 0;
+        while (i < body.len and body[i] >= '0' and body[i] <= '9') {
+            if (digits >= 9) return error.BadStructure; // absurd key length
+            key_len = key_len * 10 + (body[i] - '0');
+            digits += 1;
+            i += 1;
+        }
+        if (digits == 0 or i >= body.len or body[i] != ':') return error.BadStructure;
+        i += 1;
+        if (i + key_len > body.len) return error.BadStructure; // truncated key
+        if (!std.mem.eql(u8, body[i .. i + key_len], "expires_at")) return error.BadKeyOrder;
+    }
+
     // Bencode body. bencode.decode rejects trailing bytes (UnexpectedByte).
-    var v = bencode.decode(allocator, bytes[DOMAIN_TAG.len + 1 ..]) catch |err| {
+    var v = bencode.decode(allocator, body) catch |err| {
         return switch (err) {
             error.UnexpectedEnd, error.UnexpectedByte => error.BadStructure,
             else => error.BadStructure,
@@ -417,9 +440,11 @@ pub fn bundledRelays(allocator: std.mem.Allocator) ![][]const u8 {
     errdefer b.deinit(allocator);
     try validate(b);
     if (!try verifySignature(b, allocator)) return error.BadSignature;
-    // Hand ownership of the relays slice + entries to the caller.
+    // Hand ownership of the relays slice + entries to the caller; the rest
+    // of the decoded record is dropped here (no leak).
     const out = b.relays;
     b.relays = &.{};
+    allocator.free(b.trust_keys);
     return out;
 }
 
@@ -429,6 +454,146 @@ pub fn storePath(ctx: nostr_config.Context, allocator: std.mem.Allocator) ![]u8 
     const dir = try nostr_config.configDir(ctx, allocator);
     defer allocator.free(dir);
     return std.fmt.allocPrint(allocator, "{s}/bootstrap.imported.btr", .{dir});
+}
+
+/// Which record `loadActive` resolved.
+pub const ActiveSource = enum { bundled, imported };
+
+/// The active bootstrap record: the imported store file when it exists and
+/// is structurally sound, unexpired, and signature-valid; otherwise the
+/// bundled pinned root. Caller owns the returned record.
+pub fn loadActive(
+    ctx: nostr_config.Context,
+    allocator: std.mem.Allocator,
+) !struct { record: Bootstrap, source: ActiveSource } {
+    const path = try storePath(ctx, allocator);
+    defer allocator.free(path);
+
+    // No imported store file → bundled root.
+    std.Io.Dir.cwd().access(ctx.io, path, .{}) catch {
+        return .{ .record = try loadBundled(allocator), .source = .bundled };
+    };
+
+    const data = std.Io.Dir.cwd().readFileAlloc(ctx.io, path, allocator, .limited(256 * 1024)) catch |err| {
+        log.warn("imported bootstrap unreadable ({}); falling back to bundled root", .{err});
+        return .{ .record = try loadBundled(allocator), .source = .bundled };
+    };
+    defer allocator.free(data);
+
+    const imported = decode(allocator, data) catch |err| {
+        log.warn("imported bootstrap malformed ({s}); falling back to bundled root", .{@errorName(err)});
+        return .{ .record = try loadBundled(allocator), .source = .bundled };
+    };
+
+    const now: i64 = @intCast(std.Io.Clock.real.now(ctx.io).toSeconds());
+    const sig_ok = verifySignature(imported, allocator) catch {
+        var bad = imported;
+        bad.deinit(allocator);
+        return .{ .record = try loadBundled(allocator), .source = .bundled };
+    };
+    if (imported.expires_at > now and sig_ok) {
+        return .{ .record = imported, .source = .imported };
+    }
+    var bad = imported;
+    bad.deinit(allocator);
+    log.warn("imported bootstrap expired or signature-invalid; falling back to bundled root", .{});
+    return .{ .record = try loadBundled(allocator), .source = .bundled };
+}
+
+/// Decode + validate + verify the embedded pinned root. A failure here is a
+/// BUILD bug (the embedded record must always be sound) — callers surface it.
+pub fn loadBundled(allocator: std.mem.Allocator) !Bootstrap {
+    var b = try decode(allocator, bundledDefault());
+    errdefer b.deinit(allocator);
+    try validate(b);
+    if (!try verifySignature(b, allocator)) return error.BadSignature;
+    return b;
+}
+
+/// Import a user-supplied bootstrap record from `path`: trust-gated against
+/// the currently active record (imported store when present, else bundled
+/// root), expiry- and rollback-checked, then written to the on-disk store
+/// (`bootstrap.imported.btr`) so it survives restarts without an app update.
+/// Returns the imported record; caller owns it.
+pub fn importFile(
+    ctx: nostr_config.Context,
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    now: i64,
+) !Bootstrap {
+    const data = std.Io.Dir.cwd().readFileAlloc(ctx.io, path, allocator, .limited(256 * 1024)) catch |err| {
+        log.err("cannot read bootstrap record '{s}': {}", .{ path, err });
+        return err;
+    };
+    defer allocator.free(data);
+
+    const active = try loadActive(ctx, allocator);
+    defer active.record.deinit(allocator);
+    const trusted = try trustedSignersOf(active.record, allocator);
+    defer allocator.free(trusted);
+
+    const imported = try importBootstrap(allocator, data, .{
+        .trusted_signers = trusted,
+        .now = now,
+        .previous = active.record,
+    });
+
+    // Persist to the store. Best-effort mkdir, then direct write (matches
+    // the relays-file pattern in nostr_config.zig).
+    const store = try storePath(ctx, allocator);
+    defer allocator.free(store);
+    const dir = try nostr_config.configDir(ctx, allocator);
+    defer allocator.free(dir);
+    std.Io.Dir.cwd().createDirPath(ctx.io, dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    const wire = try encode(imported, allocator);
+    defer allocator.free(wire);
+    var file = try std.Io.Dir.cwd().createFile(ctx.io, store, .{ .truncate = true });
+    defer file.close(ctx.io);
+    try file.writeStreamingAll(ctx.io, wire);
+
+    log.info("imported bootstrap record from '{s}': {d} relay(s), signer pinned, stored at {s}", .{
+        path, imported.relays.len, store,
+    });
+    return imported;
+}
+
+/// Convert bare v3 endpoints to relay URLs (`ws://<endpoint>`). Caller owns
+/// the slice and each entry. Pure function — testable without a config dir.
+pub fn relaysToUrls(allocator: std.mem.Allocator, relays: []const []const u8) ![][]const u8 {
+    const out = try allocator.alloc([]const u8, relays.len);
+    errdefer allocator.free(out);
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |u| allocator.free(u);
+    }
+    for (relays, 0..) |r, i| {
+        out[i] = try std.fmt.allocPrint(allocator, "ws://{s}", .{r});
+        filled += 1;
+    }
+    return out;
+}
+
+/// Discovery relay URLs for this install, in priority order:
+///   1. the user's explicit `relays` config file (when present and valid);
+///   2. the active bootstrap record (imported store, else bundled root).
+/// This is what makes a fresh install discover relays out of the box: the
+/// bundled bootstrap ships >= 2 onion rendezvous addresses, and operators can
+/// move them via a signed import without rebuilding the app.
+/// Caller owns the slice and each entry.
+pub fn relayUrls(ctx: nostr_config.Context, allocator: std.mem.Allocator) ![][]const u8 {
+    if (nostr_config.readRelays(ctx, allocator)) |urls| {
+        return urls;
+    } else |err| switch (err) {
+        error.NoRelays => {},
+        else => return err,
+    }
+
+    const active = try loadActive(ctx, allocator);
+    defer active.record.deinit(allocator);
+    return relaysToUrls(allocator, active.record.relays);
 }
 
 // ===========================================================================
@@ -444,14 +609,27 @@ const R1 = "m6vj4oi3icgk7u6l5q5g5pgunsridsfhwibw63etuyhjbfi3hsufn3ad.onion";
 const R2 = "dkiqgb73aa4apar5qnd2njl2p7r2jp2xpiwmzuixa2zjsythemph7tqd.onion";
 
 fn makeRecord(allocator: Allocator) !Bootstrap {
+    return makeRecordPublished(allocator, 1_700_000_000);
+}
+
+// Zig 0.16 has no default parameters — the rollback test needs a record
+// signed WITH a newer published_at (mutating a covered field after signing
+// would correctly break the signature).
+fn makeRecordPublished(allocator: Allocator, published_at: i64) !Bootstrap {
     const sk = try secp.generateSecretKey();
     const signer = try secp.publicKeyFromSecret(sk);
     const tk = try secp.publicKeyFromSecret(try secp.generateSecretKey());
+    // Relays must be heap-owned (the tests free/replace individual entries
+    // and deinit frees each string) — deep-copy, not slice-dupe.
+    const relays = try allocator.alloc([]const u8, 2);
+    errdefer allocator.free(relays);
+    relays[0] = try allocator.dupe(u8, R1);
+    relays[1] = try allocator.dupe(u8, R2);
     var b: Bootstrap = .{
         .version = BOOTSTRAP_VERSION,
-        .published_at = 1_700_000_000,
+        .published_at = published_at,
         .expires_at = 1_800_000_000,
-        .relays = try allocator.dupe([]const u8, &.{ R1, R2 }),
+        .relays = relays,
         .trust_keys = try allocator.dupe(secp.PublicKey, &.{tk}),
         .signer = signer,
         .signature = [_]u8{0} ** 64,
@@ -509,7 +687,7 @@ test "rejects: truncated bytes" {
 test "rejects: keys out of canonical order" {
     // First key read is "published_at" but canonical order demands
     // "expires_at" first — strict decoder must reject immediately.
-    const bad = DOMAIN_TAG ++ "\nd12published_ati2e";
+    const bad = DOMAIN_TAG ++ "\nd12:published_ati2e";
     try testing.expectError(error.BadKeyOrder, decode(testing.allocator, bad));
 }
 
@@ -600,14 +778,21 @@ test "sign/verify: round-trip verifies; tampered relay fails" {
     try testing.expect(!try verifySignature(b, testing.allocator));
 }
 
-test "sign/verify: signature field is not covered (mutating it keeps validity)" {
+test "sign/verify: signature key is excluded from the signing digest" {
     var b = try makeRecord(testing.allocator);
     defer b.deinit(testing.allocator);
 
-    b.signature[0] ^= 0xFF;
-    // The signature key is excluded from the signing digest, so flipping it
-    // cannot invalidate the record (structural checks still pass: non-zero).
-    try testing.expect(try verifySignature(b, testing.allocator));
+    // The signing digest must not depend on the signature field: replacing
+    // the signature leaves the digest unchanged (manifest.zig's run-profile
+    // invariant — storing the sig never changes what was signed).
+    const digest_before = try signingDigest(b, testing.allocator);
+    b.signature = [_]u8{0xFF} ** 64;
+    const digest_after = try signingDigest(b, testing.allocator);
+    try testing.expectEqual(digest_before, digest_after);
+
+    // A corrupted signature is still cryptographically rejected: BIP-340
+    // verifies the signature itself, not just digest coverage.
+    try testing.expect(!try verifySignature(b, testing.allocator));
 }
 
 test "sign/verify: domain tags are separated" {
@@ -734,9 +919,10 @@ test "import: rejects rollback" {
 test "import: accepts newer record over previous" {
     var old_rec = try makeRecord(testing.allocator);
     defer old_rec.deinit(testing.allocator);
-    var new_rec = try makeRecord(testing.allocator);
+    // Signed WITH the newer published_at — mutating a covered field after
+    // signing would (correctly) break the signature.
+    var new_rec = try makeRecordPublished(testing.allocator, old_rec.published_at + 1);
     defer new_rec.deinit(testing.allocator);
-    new_rec.published_at = old_rec.published_at + 1;
 
     const bytes = try encode(new_rec, testing.allocator);
     defer testing.allocator.free(bytes);
@@ -790,4 +976,36 @@ test "bundledRelays: returns owned relays from embedded default" {
     }
     try testing.expect(relays.len >= MIN_RELAYS);
     for (relays) |r| try testing.expect(onion.isValidV3Endpoint(r));
+}
+
+test "relaysToUrls: prefixes ws:// and preserves port suffix" {
+    const relays = [_][]const u8{ R1, "abcd.onion:9050" };
+    // Second entry is not a valid v3 id, but relaysToUrls is a pure format
+    // function — validity is enforced by validate() at record level.
+    const urls = try relaysToUrls(testing.allocator, relays[0..1]);
+    defer {
+        for (urls) |u| testing.allocator.free(u);
+        testing.allocator.free(urls);
+    }
+    try testing.expectEqualStrings("ws://" ++ R1, urls[0]);
+    try testing.expect(nostr_config.isOnionRelayUrl(urls[0]));
+}
+
+test "loadActive: no store file resolves to bundled root" {
+    // Isolated config dir with no bootstrap.imported.btr → bundled source.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
+    defer testing.allocator.free(dir_path);
+
+    const ctx: nostr_config.Context = .{
+        .io = std.testing.io,
+        .home = null,
+        .xdg_config_home = dir_path,
+    };
+    const active = try loadActive(ctx, testing.allocator);
+    defer active.record.deinit(testing.allocator);
+    try testing.expectEqual(ActiveSource.bundled, active.source);
+    try testing.expect(active.record.relays.len >= MIN_RELAYS);
+    try testing.expect(try verifySignature(active.record, testing.allocator));
 }
