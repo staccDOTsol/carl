@@ -68,7 +68,7 @@ pub const DiscoveryRecord = struct {
     seed_onions: [][]const u8,
 
     /// All endpoints pass v3 validation and there are no duplicates.
-    pub fn validate(self: DiscoveryRecord) error{InvalidEndpoint, DuplicateEndpoint}!void {
+    pub fn validate(self: DiscoveryRecord) error{ InvalidEndpoint, DuplicateEndpoint }!void {
         for (self.seed_onions, 0..) |a, i| {
             if (!isValidV3Endpoint(a)) return error.InvalidEndpoint;
             for (self.seed_onions[i + 1 ..]) |b| {
@@ -82,7 +82,6 @@ pub const DiscoveryRecord = struct {
         allocator.free(self.seed_onions);
     }
 };
-
 
 // ===========================================================================
 // Discovery record wire format (mirror routing)
@@ -175,7 +174,6 @@ pub fn decodeDiscovery(allocator: Allocator, bytes: []const u8) DiscoveryWireErr
     rec.validate() catch return error.BadField;
     return rec;
 }
-
 
 // ===========================================================================
 // Tests
@@ -281,7 +279,7 @@ test "onion: discovery record wire rejects malformed input" {
     // Hand-built wire with a clearnet endpoint must be rejected (spec §4).
     const bad_entries = [_]bencode.Value.DictEntry{
         .{ .key = "descriptor_hash", .value = .{ .string = &[_]u8{1} ** 32 } },
-        .{ .key = "seed_onions", .value = .{ .list = &[_]bencode.Value{.{ .string = "1.2.3.4:80" }}} },
+        .{ .key = "seed_onions", .value = .{ .list = &[_]bencode.Value{.{ .string = "1.2.3.4:80" }} } },
     };
     var bad_wire: std.ArrayList(u8) = .empty;
     defer bad_wire.deinit(a);

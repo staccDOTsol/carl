@@ -203,6 +203,12 @@ pub fn main(init: std.process.Init) !void {
         try cmdBootstrapGen(init.io, allocator, stdout, args[2..]);
     } else if (std.mem.eql(u8, command, "mirror")) {
         try cmdMirror(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "hf-import")) {
+        try cmdHfImport(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "hf-diff")) {
+        try cmdHfDiff(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "hf-show")) {
+        try cmdHfShow(init.io, allocator, stdout, args[2..]);
     } else {
         log.err("unknown command: {s}", .{command});
         std.process.exit(1);
@@ -297,6 +303,24 @@ fn printUsage(io: std.Io) void {
         \\           --onion marks the mirror's own hidden-service endpoint so
         \\           discovery records are overlaid with it on the wire.
         \\           --sk accepts a 64-char hex key or a path to a key file.
+        \\  hf-import <repo-id>... [--store dir] [--api-base url] [--revision ref]
+        \\         [--token t] [--no-verify]
+        \\           HF catalog importer — the ONLY component allowed to talk to
+        \\           Hugging Face directly (spec §2/§3); runs standalone as an
+        \\           operator tool. Replicates repo ids, immutable upstream git
+        \\           commit ids, license metadata, card presence+digest, status,
+        \\           and file paths+sizes into a canonical bencode snapshot
+        \\           (<store>/snapshot-<unix>.btr + latest.btr). `complete=true`
+        \\           is only ever set after a real second-pass upstream
+        \\           comparison; --no-verify leaves it false with a note.
+        \\           Missing (404/restricted/fetch error) and unknown (license/
+        \\           size unknown) entries are exposed per-repo with reasons.
+        \\  hf-diff [repo-id]... [--store dir] [--api-base url]
+        \\           re-fetch the stored snapshot's repos (or given ids) and
+        \\           report ADDED/REMOVED/CHANGED + fresh= vs upstream.
+        \\  hf-show [--store dir]
+        \\           print the stored snapshot summary (time, coverage,
+        \\           complete/note, missing/unknown, per-repo lines).
         \\  daemon [--port p] [--bt-port p] [--route direct|proxy|tor|i2p] [--socks url]
         \\         [--i2p-sam host:port] [--download-dir d] [--token tok] [--parent-pid pid]
         \\         [--tor-control host:port] [--tor-cookie path] [--tor-onion-port p]
@@ -2441,6 +2465,197 @@ fn parseProxy(extra_args: []const [:0]const u8) ?carl.proxy.Proxy {
 fn parseFlagPresent(extra_args: []const [:0]const u8, flag: []const u8) bool {
     for (extra_args) |a| if (std.mem.eql(u8, a, flag)) return true;
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// HF catalog importer commands (spec §2/§3: the ONLY component allowed HF
+// egress; runs standalone as an operator tool — clients never see clearnet).
+// ---------------------------------------------------------------------------
+
+const HfFlags = struct {
+    repos: std.ArrayList([:0]const u8),
+    store: ?[]const u8 = null,
+    api_base: ?[]const u8 = null,
+    revision: ?[]const u8 = null,
+    token: ?[]const u8 = null,
+    no_verify: bool = false,
+};
+
+fn parseHfFlags(allocator: std.mem.Allocator, args: []const [:0]const u8) !HfFlags {
+    var f = HfFlags{ .repos = .empty };
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--store")) {
+            i += 1;
+            if (i >= args.len) {
+                log.err("--store needs a value", .{});
+                std.process.exit(1);
+            }
+            f.store = args[i];
+        } else if (std.mem.eql(u8, a, "--api-base")) {
+            i += 1;
+            if (i >= args.len) {
+                log.err("--api-base needs a value", .{});
+                std.process.exit(1);
+            }
+            f.api_base = args[i];
+        } else if (std.mem.eql(u8, a, "--revision")) {
+            i += 1;
+            if (i >= args.len) {
+                log.err("--revision needs a value", .{});
+                std.process.exit(1);
+            }
+            f.revision = args[i];
+        } else if (std.mem.eql(u8, a, "--token")) {
+            i += 1;
+            if (i >= args.len) {
+                log.err("--token needs a value", .{});
+                std.process.exit(1);
+            }
+            f.token = args[i];
+        } else if (std.mem.eql(u8, a, "--no-verify")) {
+            f.no_verify = true;
+        } else if (a.len > 0 and a[0] == '-') {
+            log.err("unknown flag: {s}", .{a});
+            std.process.exit(1);
+        } else {
+            try f.repos.append(allocator, a);
+        }
+    }
+    return f;
+}
+
+fn defaultHfStore(allocator: std.mem.Allocator) ![]const u8 {
+    // <cwd>/hf-catalog-store unless --store given; operator tool, explicit
+    // location on disk is the point.
+    return allocator.dupe(u8, "hf-catalog-store");
+}
+
+fn printSnapSummary(io: std.Io, stdout: anytype, snap: carl.hf_catalog.Snapshot, store: ?[]const u8) !void {
+    try stdout.print(
+        \\snapshot_time={d} complete={} note={s}
+        \\requested={d} imported={d} missing={d} unknown={d}
+        \\
+    , .{
+        snap.snapshot_time,
+        snap.complete,
+        if (snap.note.len > 0) snap.note else "-",
+        snap.requested_repos.len,
+        snap.imported,
+        snap.missing.len,
+        snap.unknown.len,
+    });
+    for (snap.missing) |m| {
+        try stdout.print("  MISSING  {s}: {s}\n", .{ m.repo, m.reason });
+    }
+    for (snap.unknown) |u| {
+        try stdout.print("  UNKNOWN  {s}: {s}\n", .{ u.repo, u.reason });
+    }
+    for (snap.repos) |r| {
+        try stdout.print(
+            "  REPO     {s} rev={s} status={s} license={s} card={} files={d} bytes={d}\n",
+            .{ r.repo_id, r.revision, r.status, if (r.license.len > 0) r.license else "-", r.card_present, r.files.len, r.total_bytes },
+        );
+    }
+    if (store) |s| try stdout.print("stored: {s}\n", .{s});
+    _ = io;
+}
+
+fn cmdHfImport(io: std.Io, allocator: std.mem.Allocator, stdout: anytype, args: []const [:0]const u8) !void {
+    var f = try parseHfFlags(allocator, args);
+    defer f.repos.deinit(allocator);
+    if (f.repos.items.len == 0) {
+        log.err("usage: carl hf-import <repo-id>... [--store dir] [--api-base url] [--revision ref] [--token t] [--no-verify]", .{});
+        std.process.exit(1);
+    }
+    const store = f.store orelse try defaultHfStore(allocator);
+    var repo_ids: std.ArrayList([]const u8) = .empty;
+    defer repo_ids.deinit(allocator);
+    for (f.repos.items) |r| try repo_ids.append(allocator, r);
+
+    // Token never required for public repos; gated/private ones need one.
+    const token = f.token;
+    const result = carl.hf_catalog.importRepos(.{
+        .io = io,
+        .allocator = allocator,
+        .api_base = f.api_base orelse carl.hf_catalog.DEFAULT_API_BASE,
+        .repo_ids = repo_ids.items,
+        .revision_override = f.revision,
+        .token = token,
+        .store_dir = store,
+        .verify = !f.no_verify,
+    }) catch |err| {
+        log.err("hf-import failed: {}", .{err});
+        std.process.exit(1);
+    };
+    defer result.deinit(allocator);
+    try printSnapSummary(io, stdout, result.snap, result.stored_path);
+    if (!result.snap.complete) {
+        // Honest status: the snapshot is NOT marked complete without an
+        // upstream comparison — exit 0 but say so loudly.
+        try stdout.print("NOTE: snapshot not complete ({s})\n", .{result.snap.note});
+    }
+}
+
+fn cmdHfDiff(io: std.Io, allocator: std.mem.Allocator, stdout: anytype, args: []const [:0]const u8) !void {
+    var f = try parseHfFlags(allocator, args);
+    defer f.repos.deinit(allocator);
+    const store = f.store orelse try defaultHfStore(allocator);
+    const old = (try carl.hf_catalog.loadLatest(io, allocator, store)) orelse {
+        log.err("no stored snapshot in '{s}' — run hf-import first", .{store});
+        std.process.exit(1);
+    };
+    defer old.deinit(allocator);
+
+    var repo_ids: std.ArrayList([]const u8) = .empty;
+    defer repo_ids.deinit(allocator);
+    // Re-fetch exactly what the stored snapshot claimed to cover, unless
+    // explicit repo ids were given.
+    const ids = if (f.repos.items.len > 0) f.repos.items else old.requested_repos;
+    for (ids) |r| try repo_ids.append(allocator, r);
+
+    const fresh = carl.hf_catalog.importRepos(.{
+        .io = io,
+        .allocator = allocator,
+        .api_base = f.api_base orelse carl.hf_catalog.DEFAULT_API_BASE,
+        .repo_ids = repo_ids.items,
+        .revision_override = f.revision,
+        .token = f.token,
+        .store_dir = null,
+        .verify = !f.no_verify,
+    }) catch |err| {
+        log.err("hf-diff refetch failed: {}", .{err});
+        std.process.exit(1);
+    };
+    defer fresh.deinit(allocator);
+
+    const report = try carl.hf_catalog.diffSnapshots(old, fresh.snap, allocator);
+    defer report.deinit(allocator);
+    try stdout.print("fresh={}\n", .{report.fresh});
+    for (report.added) |a| try stdout.print("  ADDED    {s}\n", .{a});
+    for (report.removed) |r| try stdout.print("  REMOVED  {s}\n", .{r});
+    for (report.changed) |c| {
+        try stdout.print("  CHANGED  {s}", .{c.repo});
+        if (c.revision_changed) try stdout.print(" revision", .{});
+        if (c.status_changed) try stdout.print(" status", .{});
+        if (c.license_changed) try stdout.print(" license", .{});
+        if (c.files_changed) try stdout.print(" files", .{});
+        if (c.total_bytes_changed) try stdout.print(" total_bytes", .{});
+        try stdout.print("\n", .{});
+    }
+}
+
+fn cmdHfShow(io: std.Io, allocator: std.mem.Allocator, stdout: anytype, args: []const [:0]const u8) !void {
+    var f = try parseHfFlags(allocator, args);
+    defer f.repos.deinit(allocator);
+    const store = f.store orelse try defaultHfStore(allocator);
+    const snap = (try carl.hf_catalog.loadLatest(io, allocator, store)) orelse {
+        log.err("no stored snapshot in '{s}' — run hf-import first", .{store});
+        std.process.exit(1);
+    };
+    defer snap.deinit(allocator);
+    try printSnapSummary(io, stdout, snap, store);
 }
 
 fn parseUnsignedFlag(extra_args: []const [:0]const u8, flag: []const u8, default: u32) u32 {

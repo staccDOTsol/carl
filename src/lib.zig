@@ -38,6 +38,8 @@ pub const drive_index = @import("drive_index.zig");
 pub const drive = @import("drive.zig");
 pub const onion = @import("onion.zig");
 pub const manifest = @import("manifest.zig");
+pub const json = @import("json.zig");
+pub const hf_catalog = @import("hf_catalog.zig");
 
 test {
     _ = bencode;
@@ -79,5 +81,7 @@ test {
     _ = onion;
     _ = manifest;
     _ = bootstrap;
+    _ = json;
+    _ = hf_catalog;
     _ = @import("integration_test.zig");
 }

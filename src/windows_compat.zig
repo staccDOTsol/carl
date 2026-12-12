@@ -5,7 +5,6 @@ const builtin = @import("builtin");
 
 /// Windows compatibility layer for socket operations
 /// Provides shims for POSIX-only APIs that don't exist on Windows
-
 pub const is_windows = builtin.os.tag == .windows;
 
 /// Windows socket type (SOCKET is UINT_PTR on 64-bit)
@@ -113,7 +112,7 @@ pub fn isWouldBlock(err: i32) bool {
 pub fn isInProgress(err: i32) bool {
     if (is_windows) {
         return err == windows.ws2_32.WSAEWOULDBLOCK or
-               err == windows.ws2_32.WSAEINVAL;
+            err == windows.ws2_32.WSAEINVAL;
     } else {
         return err == posix.E.INPROGRESS;
     }

@@ -46,6 +46,13 @@ pub const Value = union(enum) {
     }
 
     /// Get the list value or null.
+    pub fn asObject(self: Value) ?[]const DictEntry {
+        return switch (self) {
+            .dict => |d| d,
+            else => null,
+        };
+    }
+
     pub fn asList(self: Value) ?[]const Value {
         return switch (self) {
             .list => |v| v,
