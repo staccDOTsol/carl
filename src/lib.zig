@@ -1,5 +1,6 @@
 pub const bencode = @import("bencode.zig");
 pub const metainfo = @import("metainfo.zig");
+pub const mirror = @import("mirror.zig");
 pub const tracker = @import("tracker.zig");
 pub const udp_tracker = @import("udp_tracker.zig");
 pub const wire = @import("wire.zig");
@@ -41,6 +42,7 @@ pub const manifest = @import("manifest.zig");
 test {
     _ = bencode;
     _ = metainfo;
+    _ = mirror;
     _ = tracker;
     _ = udp_tracker;
     _ = wire;

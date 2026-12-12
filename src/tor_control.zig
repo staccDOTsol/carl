@@ -34,6 +34,11 @@ pub const HiddenService = struct {
     service_id: []const u8,
     onion_host: []const u8,
     onion_port: u16,
+    /// Base64 key blob (`ED25519-V3:...`) from the ADD_ONION reply. Present
+    /// for freshly generated services (NEW:), absent when re-added with an
+    /// existing key. Persist it to keep the same .onion address across
+    /// restarts (the mirror store does exactly that in onion_key.txt).
+    private_key: ?[]const u8 = null,
 
     pub fn deinit(self: *HiddenService) void {
         self.delOnion() catch |err| {
@@ -41,6 +46,7 @@ pub const HiddenService = struct {
         };
         self.allocator.free(self.service_id);
         self.allocator.free(self.onion_host);
+        if (self.private_key) |pk| self.allocator.free(pk);
         self.stream.close(self.io);
     }
 
@@ -69,9 +75,17 @@ pub const Options = struct {
     local_port: u16,
     /// Virtual port exposed on the onion (default 80).
     onion_port: u16 = 80,
+    /// Existing v3 key blob (`ED25519-V3:<base64>`, exactly as returned in an
+    /// earlier ADD_ONION `PrivateKey=` reply). When set, the service is
+    /// re-created with that key — same .onion address, stable across restarts.
+    /// When null, a fresh service is generated (NEW:ED25519-V3).
+    existing_key: ?[]const u8 = null,
 };
 
 /// Create a v3 hidden service forwarding `onion_port` → `127.0.0.1:local_port`.
+/// With `opts.existing_key` set, re-creates the service bound to that key
+/// instead of generating a fresh one (verified: tor replies with the SAME
+/// ServiceID, so the .onion address is stable across restarts).
 pub fn addOnion(
     io: std.Io,
     allocator: Allocator,
@@ -85,12 +99,20 @@ pub fn addOnion(
 
     authenticate(io, allocator, stream, cookie_path) catch return error.AuthFailed;
 
-    var cmd_buf: [256]u8 = undefined;
-    const cmd = std.fmt.bufPrint(
-        &cmd_buf,
-        "ADD_ONION NEW:ED25519-V3 Port={d},127.0.0.1:{d}\r\n",
-        .{ opts.onion_port, opts.local_port },
-    ) catch return error.CommandFailed;
+    // 512: existing_key blobs are ~100 chars; keep headroom.
+    var cmd_buf: [512]u8 = undefined;
+    const cmd = if (opts.existing_key) |key|
+        std.fmt.bufPrint(
+            &cmd_buf,
+            "ADD_ONION {s} Port={d},127.0.0.1:{d}\r\n",
+            .{ key, opts.onion_port, opts.local_port },
+        ) catch return error.CommandFailed
+    else
+        std.fmt.bufPrint(
+            &cmd_buf,
+            "ADD_ONION NEW:ED25519-V3 Port={d},127.0.0.1:{d}\r\n",
+            .{ opts.onion_port, opts.local_port },
+        ) catch return error.CommandFailed;
     sendCommand(io, stream, cmd) catch return error.CommandFailed;
 
     const reply = readReplyAlloc(io, allocator, stream) catch return error.InvalidResponse;
@@ -99,12 +121,17 @@ pub fn addOnion(
     const service_id = parseServiceId(allocator, reply) catch return error.InvalidResponse;
     errdefer allocator.free(service_id);
 
+    // Optional: freshly generated services carry the key blob for persistence.
+    // A re-add with an existing key has no PrivateKey line (verified live).
+    const private_key = parsePrivateKey(allocator, reply) catch null;
+
     const onion_host = std.fmt.allocPrint(allocator, "{s}.onion", .{service_id}) catch return error.OutOfMemory;
     errdefer allocator.free(onion_host);
 
     if (!isValidV3OnionHost(onion_host)) {
         allocator.free(service_id);
         allocator.free(onion_host);
+        if (private_key) |pk| allocator.free(pk);
         return error.BadOnionHost;
     }
 
@@ -119,6 +146,7 @@ pub fn addOnion(
         .service_id = service_id,
         .onion_host = onion_host,
         .onion_port = opts.onion_port,
+        .private_key = private_key,
     };
 }
 
@@ -434,6 +462,28 @@ fn readReply(
     return buf[0..len];
 }
 
+/// Extract the `PrivateKey=<blob>` line from an ADD_ONION reply. Present for
+/// freshly generated services (NEW:), absent when re-adding with an existing
+/// key (verified live). Returns null when absent, so callers can treat it as
+/// optional; the blob is `ED25519-V3:<base64>` and feeds back into
+/// `Options.existing_key` for a stable onion address across restarts.
+pub fn parsePrivateKey(
+    allocator: std.mem.Allocator,
+    reply: []const u8,
+) error{ OutOfMemory, InvalidResponse }!?[]const u8 {
+    var lines = std.mem.tokenizeAny(u8, reply, "\r\n");
+    while (lines.next()) |line| {
+        const prefix = "250-PrivateKey=";
+        if (line.len >= prefix.len and std.mem.eql(u8, line[0..prefix.len], prefix)) {
+            const blob = line[prefix.len..];
+            if (blob.len == 0) return error.InvalidResponse;
+            const duped = try allocator.dupe(u8, blob);
+            return duped;
+        }
+    }
+    return null;
+}
+
 /// Extract ServiceID from a multi-line `ADD_ONION` reply.
 pub fn parseServiceId(allocator: Allocator, reply: []const u8) Error![]u8 {
     var lines = std.mem.tokenizeAny(u8, reply, "\r\n");
@@ -495,4 +545,18 @@ test "parseServiceId" {
     defer allocator.free(id);
     try std.testing.expectEqual(@as(usize, 56), id.len);
     try std.testing.expectEqualStrings(&label, id);
+}
+
+test "parsePrivateKey: extracts blob from NEW reply, null for existing-key re-add" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const new_reply = "250-ServiceID=3vakoxw5z363cj4q.onion\r\n250-PrivateKey=ED25519-V3:...Qm9sbG94...\r\n250 OK\r\n";
+    const pk = try parsePrivateKey(a, new_reply);
+    defer if (pk) |k| a.free(k);
+    try testing.expect(pk != null);
+    try testing.expectEqualStrings("ED25519-V3:...Qm9sbG94...", pk.?);
+
+    // Re-add reply carries no PrivateKey line.
+    const readd = try parsePrivateKey(a, "250-ServiceID=3vakoxw5z363cj4q.onion\r\n250 OK\r\n");
+    try testing.expectEqual(@as(?[]const u8, null), readd);
 }

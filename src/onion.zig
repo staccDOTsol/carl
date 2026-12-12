@@ -6,6 +6,7 @@
 //! filtered by v3 onion validity *before* dialing (spec §4).
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const bencode = @import("bencode.zig");
 
 /// Tor v3 onion address: 56-char base32 body (same alphabet as
 /// tor_control.isValidServiceId: a-z2-7) plus the ".onion" suffix — 62 chars.
@@ -82,6 +83,100 @@ pub const DiscoveryRecord = struct {
     }
 };
 
+
+// ===========================================================================
+// Discovery record wire format (mirror routing)
+// ===========================================================================
+//
+// The discovery record is the mirror's routing metadata: descriptor hash ->
+// live seed onion endpoints. It is deliberately UNSIGNED routing state — the
+// trust anchor is the mirror's signed snapshot/manifest; a record only earns
+// seeds once the mirror serving it is verified. Format:
+//
+//   "carl/discovery/v1\n" + bencode dict with exactly the sorted keys
+//   `descriptor_hash` (32 raw bytes) and `seed_onions` (list of endpoints).
+//
+// Decoding is strict: exact domain tag, exact key set in canonical order,
+// 32-byte hash, and every endpoint passes v3 validation before use.
+
+pub const discovery_domain: []const u8 = "carl/discovery/v1";
+
+pub const DiscoveryWireError = error{
+    BadDomainTag,
+    BadStructure,
+    BadField,
+    BadKeyOrder,
+    OutOfMemory,
+};
+
+/// Encode a discovery record into the mirror wire format. The record is
+/// validated first: invalid or duplicate endpoints never reach the wire.
+pub fn encodeDiscovery(r: DiscoveryRecord, allocator: Allocator) DiscoveryWireError![]u8 {
+    r.validate() catch return error.BadField;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, discovery_domain);
+    try out.append(allocator, '\n');
+    var onions: std.ArrayList(bencode.Value) = .empty;
+    defer onions.deinit(allocator);
+    for (r.seed_onions) |ep| try onions.append(allocator, .{ .string = ep });
+    const onion_slice = try onions.toOwnedSlice(allocator);
+    defer allocator.free(onion_slice); // bencode.encode copies; it does not take ownership
+    const entries = [_]bencode.Value.DictEntry{
+        .{ .key = "descriptor_hash", .value = .{ .string = &r.descriptor_hash } },
+        .{ .key = "seed_onions", .value = .{ .list = onion_slice } },
+    };
+    const enc = try bencode.encode(allocator, .{ .dict = &entries });
+    defer allocator.free(enc);
+    try out.appendSlice(allocator, enc);
+    return out.toOwnedSlice(allocator);
+}
+
+/// Decode and strictly validate a discovery record wire. Ownership of all
+/// returned slices transfers to the caller (via `DiscoveryRecord.deinit`).
+pub fn decodeDiscovery(allocator: Allocator, bytes: []const u8) DiscoveryWireError!DiscoveryRecord {
+    if (bytes.len < discovery_domain.len + 1) return error.BadDomainTag;
+    if (!std.mem.eql(u8, bytes[0..discovery_domain.len], discovery_domain)) return error.BadDomainTag;
+    if (bytes[discovery_domain.len] != '\n') return error.BadDomainTag;
+    var v = bencode.decode(allocator, bytes[discovery_domain.len + 1 ..]) catch return error.BadStructure;
+    defer v.deinit(allocator);
+    const entries = switch (v) {
+        .dict => |e| e,
+        else => return error.BadStructure,
+    };
+    if (entries.len != 2) return error.BadStructure;
+    if (!std.mem.eql(u8, entries[0].key, "descriptor_hash")) return error.BadKeyOrder;
+    if (!std.mem.eql(u8, entries[1].key, "seed_onions")) return error.BadKeyOrder;
+    const hash = switch (entries[0].value) {
+        .string => |s| s,
+        else => return error.BadField,
+    };
+    if (hash.len != 32) return error.BadField;
+    const onion_list = switch (entries[1].value) {
+        .list => |l| l,
+        else => return error.BadField,
+    };
+    var rec = DiscoveryRecord{
+        .descriptor_hash = undefined,
+        .seed_onions = try allocator.alloc([]const u8, onion_list.len),
+    };
+    errdefer {
+        for (rec.seed_onions) |ep| allocator.free(ep);
+        allocator.free(rec.seed_onions);
+    }
+    @memcpy(&rec.descriptor_hash, hash);
+    for (onion_list, 0..) |item, i| {
+        const ep = switch (item) {
+            .string => |s| s,
+            else => return error.BadField,
+        };
+        rec.seed_onions[i] = try allocator.dupe(u8, ep);
+    }
+    rec.validate() catch return error.BadField;
+    return rec;
+}
+
+
 // ===========================================================================
 // Tests
 // ===========================================================================
@@ -148,4 +243,65 @@ test "onion: DiscoveryRecord rejects invalid + duplicate endpoints" {
     try std.testing.expectError(error.DuplicateEndpoint, rec.validate());
     rec.seed_onions = &ok_endpoints;
     try rec.validate();
+}
+
+test "onion: discovery record wire round trip" {
+    const a = std.testing.allocator;
+    var buf: [80]u8 = undefined;
+    const ep = std.fmt.bufPrint(&buf, "{s}.onion", .{body56}) catch unreachable;
+    const ep2 = try a.dupe(u8, std.fmt.bufPrint(&buf, "{s}.onion:8080", .{body56}) catch unreachable);
+    defer a.free(ep2);
+    var onions = [_][]const u8{ ep, ep2 };
+    var rec = DiscoveryRecord{
+        .descriptor_hash = [_]u8{0x42} ** 32,
+        .seed_onions = &onions,
+    };
+    const wire = try encodeDiscovery(rec, a);
+    defer a.free(wire);
+    try std.testing.expect(wire.len > discovery_domain.len);
+    try std.testing.expectEqualStrings(discovery_domain, wire[0..discovery_domain.len]);
+    const back = try decodeDiscovery(a, wire);
+    defer back.deinit(a);
+    try std.testing.expectEqualSlices(u8, &rec.descriptor_hash, &back.descriptor_hash);
+    try std.testing.expectEqual(onions.len, back.seed_onions.len);
+    try std.testing.expectEqualStrings(ep, back.seed_onions[0]);
+    try std.testing.expectEqualStrings(ep2, back.seed_onions[1]);
+}
+
+test "onion: discovery record wire rejects malformed input" {
+    const a = std.testing.allocator;
+    // Bad domain tag.
+    try std.testing.expectError(error.BadDomainTag, decodeDiscovery(a, "carl/discovery/v2\nd9:zzzzzzzzz"));
+    // Empty seed_onions is legal routing state.
+    const empty = try encodeDiscovery(.{ .descriptor_hash = [_]u8{7} ** 32, .seed_onions = &.{} }, a);
+    defer a.free(empty);
+    const rec = try decodeDiscovery(a, empty);
+    defer rec.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), rec.seed_onions.len);
+    // Hand-built wire with a clearnet endpoint must be rejected (spec §4).
+    const bad_entries = [_]bencode.Value.DictEntry{
+        .{ .key = "descriptor_hash", .value = .{ .string = &[_]u8{1} ** 32 } },
+        .{ .key = "seed_onions", .value = .{ .list = &[_]bencode.Value{.{ .string = "1.2.3.4:80" }}} },
+    };
+    var bad_wire: std.ArrayList(u8) = .empty;
+    defer bad_wire.deinit(a);
+    try bad_wire.appendSlice(a, discovery_domain);
+    try bad_wire.append(a, '\n');
+    const bad_enc = try bencode.encode(a, .{ .dict = &bad_entries });
+    defer a.free(bad_enc);
+    try bad_wire.appendSlice(a, bad_enc);
+    try std.testing.expectError(error.BadField, decodeDiscovery(a, bad_wire.items));
+    // Key order matters: seed_onions first must be rejected.
+    const swapped = [_]bencode.Value.DictEntry{
+        .{ .key = "seed_onions", .value = .{ .list = &.{} } },
+        .{ .key = "descriptor_hash", .value = .{ .string = &[_]u8{1} ** 32 } },
+    };
+    var swap_wire: std.ArrayList(u8) = .empty;
+    defer swap_wire.deinit(a);
+    try swap_wire.appendSlice(a, discovery_domain);
+    try swap_wire.append(a, '\n');
+    const swap_enc = try bencode.encode(a, .{ .dict = &swapped });
+    defer a.free(swap_enc);
+    try swap_wire.appendSlice(a, swap_enc);
+    try std.testing.expectError(error.BadKeyOrder, decodeDiscovery(a, swap_wire.items));
 }

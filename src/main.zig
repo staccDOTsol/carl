@@ -185,6 +185,8 @@ pub fn main(init: std.process.Init) !void {
         try cmdBootstrapImport(nostr_ctx, allocator, stdout, args[2]);
     } else if (std.mem.eql(u8, command, "bootstrap-gen")) {
         try cmdBootstrapGen(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "mirror")) {
+        try cmdMirror(init.io, allocator, stdout, args[2..]);
     } else {
         log.err("unknown command: {s}", .{command});
         std.process.exit(1);
@@ -253,6 +255,22 @@ fn printUsage(io: std.Io) void {
         \\           sign a new bootstrap record (operator tool: rotations and
         \\           user-supplied bootstraps). Generates missing keys and writes
         \\           their secrets to the --*-out files (0600); keep them safe.
+        \\  mirror init <manifest.btr> --store <dir> [--descriptor <path>]...
+        \\         [--discovery <path>]... --sk <file|64hex>
+        \\           initialize a signed mirror store from a release manifest
+        \\           (manifest.zig wire bytes): signer binding is enforced and
+        \\           the store's snapshot/manifest/descriptors are written.
+        \\  mirror publish <manifest.btr> --store <dir> --sk <file|64hex>
+        \\           publish a new manifest revision into an existing store:
+        \\           manifest.btr is replaced atomically and the repo's release
+        \\           ref in snapshot.btr is updated (latest revision wins).
+        \\  mirror serve --store <dir> [--port p] [--onion <v3.onion>]
+        \\           serve the store over HTTP on 127.0.0.1 (default port 8317):
+        \\           /, /health, /manifest.json, /manifest.btr, /snapshot.btr,
+        \\           /descriptors[/<name>], /discovery/<hash>.btr, /files/<rel>.
+        \\           --onion marks the mirror's own hidden-service endpoint so
+        \\           discovery records are overlaid with it on the wire.
+        \\           --sk accepts a 64-char hex key or a path to a key file.
         \\  daemon [--port p] [--bt-port p] [--route direct|proxy|tor|i2p] [--socks url]
         \\         [--i2p-sam host:port] [--download-dir d] [--token tok] [--parent-pid pid]
         \\         [--tor-control host:port] [--tor-cookie path] [--tor-onion-port p]
@@ -1742,6 +1760,142 @@ fn keyHex(key: carl.secp.PublicKey, allocator: std.mem.Allocator) ![]u8 {
 
 /// Collect every occurrence of `flag` and its value (parseFlag only returns
 /// the first). Caller owns the slice (values borrow extra_args).
+
+/// Parse --sk: either a 64-char lowercase hex key or a path to a key file
+/// (whose contents are trimmed and hex-decoded). Exits 1 on bad input.
+fn parseMirrorSk(io: std.Io, allocator: std.mem.Allocator, s: []const u8) !carl.secp.SecretKey {
+    var key: carl.secp.SecretKey = undefined;
+    if (s.len == 64) {
+        carl.secp.fromHex(s, &key) catch {
+            log.err("mirror: --sk is not 64 lowercase hex chars", .{});
+            std.process.exit(1);
+        };
+        return key;
+    }
+    const data = std.Io.Dir.cwd().readFileAlloc(io, s, allocator, .limited(4096)) catch |err| {
+        log.err("mirror: cannot read --sk file '{s}': {}", .{ s, err });
+        std.process.exit(1);
+    };
+    defer allocator.free(data);
+    const trimmed = std.mem.trim(u8, data, " \r\n\t");
+    if (trimmed.len != 64) {
+        log.err("mirror: --sk file '{s}' does not hold a 64-char hex key", .{s});
+        std.process.exit(1);
+    }
+    carl.secp.fromHex(trimmed, &key) catch {
+        log.err("mirror: --sk file '{s}' is not lowercase hex", .{s});
+        std.process.exit(1);
+    };
+    return key;
+}
+
+fn hexOut(key: *const [32]u8) [64]u8 {
+    var out: [64]u8 = undefined;
+    _ = carl.secp.toHex(key, &out);
+    return out;
+}
+
+/// `carl mirror <init|publish|serve>` — the signed-mirror operator surface
+/// (spec §2/§3): initialize a store from a manifest, publish new revisions,
+/// and serve the store over loopback HTTP.
+fn cmdMirror(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    if (extra_args.len == 0) {
+        log.err("usage: carl mirror <init|publish|serve> ... (see --help)", .{});
+        std.process.exit(1);
+    }
+    const sub = extra_args[0];
+    const rest = extra_args[1..];
+
+    if (std.mem.eql(u8, sub, "init")) {
+        if (rest.len == 0) {
+            log.err("usage: carl mirror init <manifest.btr> --store <dir> [--descriptor <path>]... [--discovery <path>]... --sk <file|64hex>", .{});
+            std.process.exit(1);
+        }
+        const manifest_path = rest[0];
+        const store_dir = parseFlag(rest, "--store") orelse {
+            log.err("mirror init: --store <dir> is required", .{});
+            std.process.exit(1);
+        };
+        const descriptors = try parseFlagAll(rest, "--descriptor", allocator);
+        defer allocator.free(descriptors);
+        const discovery = try parseFlagAll(rest, "--discovery", allocator);
+        defer allocator.free(discovery);
+        const sk_str = parseFlag(rest, "--sk") orelse {
+            log.err("mirror init: --sk <file|64hex> is required", .{});
+            std.process.exit(1);
+        };
+        const sk = try parseMirrorSk(io, allocator, sk_str);
+        const res = try carl.mirror.initStore(io, allocator, .{
+            .root = store_dir,
+            .manifest_path = manifest_path,
+            .sk = sk,
+            .descriptor_paths = descriptors,
+            .discovery_paths = discovery,
+        });
+        defer res.deinit(allocator);
+        const signer_hex = hexOut(&res.signer);
+        const digest_hex = hexOut(&res.release_digest);
+        try stdout.print(
+            "{{\"ok\":true,\"command\":\"mirror init\",\"store\":\"{s}\",\"signer\":\"{s}\",\"repo_id\":\"{s}\",\"upstream_revision\":\"{s}\",\"release_digest\":\"{s}\",\"descriptor_count\":{d},\"discovery_count\":{d}}}\n",
+            .{ store_dir, &signer_hex, res.repo_id, res.upstream_revision, &digest_hex, res.descriptor_count, res.discovery_count },
+        );
+        try stdout.flush();
+    } else if (std.mem.eql(u8, sub, "publish")) {
+        if (rest.len == 0) {
+            log.err("usage: carl mirror publish <manifest.btr> --store <dir> --sk <file|64hex>", .{});
+            std.process.exit(1);
+        }
+        const manifest_path = rest[0];
+        const store_dir = parseFlag(rest, "--store") orelse {
+            log.err("mirror publish: --store <dir> is required", .{});
+            std.process.exit(1);
+        };
+        const sk_str = parseFlag(rest, "--sk") orelse {
+            log.err("mirror publish: --sk <file|64hex> is required", .{});
+            std.process.exit(1);
+        };
+        const sk = try parseMirrorSk(io, allocator, sk_str);
+        const res = try carl.mirror.publishManifest(io, allocator, store_dir, manifest_path, sk);
+        defer allocator.free(res.repo_id);
+        defer allocator.free(res.upstream_revision);
+        const signer_hex = hexOut(&res.signer);
+        const digest_hex = hexOut(&res.release_digest);
+        try stdout.print(
+            "{{\"ok\":true,\"command\":\"mirror publish\",\"store\":\"{s}\",\"signer\":\"{s}\",\"repo_id\":\"{s}\",\"upstream_revision\":\"{s}\",\"release_digest\":\"{s}\"}}\n",
+            .{ store_dir, &signer_hex, res.repo_id, res.upstream_revision, &digest_hex },
+        );
+        try stdout.flush();
+    } else if (std.mem.eql(u8, sub, "serve")) {
+        const store_dir = parseFlag(rest, "--store") orelse {
+            log.err("usage: carl mirror serve --store <dir> [--port p] [--onion <v3.onion>]", .{});
+            std.process.exit(1);
+        };
+        const port = parsePortFlag(rest, "--port", 8317);
+        const onion = parseFlag(rest, "--onion");
+        const store = try carl.mirror.loadStore(io, allocator, store_dir);
+        log.info("mirror: serving {s} on 127.0.0.1:{d} (signer {s})", .{
+            store_dir,
+            port,
+            hexOut(&store.signer),
+        });
+        try carl.mirror.serve(.{
+            .io = io,
+            .allocator = allocator,
+            .store = store,
+            .port = port,
+            .onion_host = onion,
+        });
+    } else {
+        log.err("unknown mirror subcommand: {s} (want init|publish|serve)", .{sub});
+        std.process.exit(1);
+    }
+}
+
 fn parseFlagAll(
     extra_args: []const [:0]const u8,
     flag: []const u8,

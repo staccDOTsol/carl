@@ -134,7 +134,8 @@ pub const Status = enum(u16) {
     method_not_allowed = 405,
     internal_error = 500,
 
-    fn reason(self: Status) []const u8 {
+    /// HTTP reason phrase (pub: mirror.zig builds HEAD responses).
+    pub fn reason(self: Status) []const u8 {
         return switch (self) {
             .ok => "OK",
             .no_content => "No Content",
