@@ -239,6 +239,8 @@ pub fn main(init: std.process.Init) !void {
         try cmdOfferShow(init.io, allocator, stdout, args[2..]);
     } else if (std.mem.eql(u8, command, "offer-liveness")) {
         try cmdOfferLiveness(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "schedule")) {
+        try cmdSchedule(init.io, allocator, stdout, args[2..]);
     } else {
         log.err("unknown command: {s}", .{command});
         std.process.exit(1);
@@ -443,6 +445,25 @@ fn printUsage(io: std.Io) void {
         \\           min-interval, default 300s; verdicts bound to the worker
         \\           key). Tor/SOCKS down = check cannot run = exit 1 failing
         \\           closed (distinct from worker-down). Exit 0 alive; 3 dead.
+        \\  schedule --model-digest HEX64 --offer offer.btr [--offer ...]
+        \\           [--verification-profile TOKEN] [--run-profile-id HEX64]
+        \\           [--tool NAME]... [--context-used N] [--output-reserve N]
+        \\           [--billing free|paid --price-ceiling N --currency CODE]
+        \\           [--capacity WORKER_HEX64=N]... [--warm WORKER_HEX64]...
+        \\           [--queue interactive|batch]
+        \\           [--session-key HEX64 --sticky-file PATH]
+        \\           the scheduler (spec S5 "Schedule"): pick ONE worker for an
+        \\           explicit model + verification mode over a pool of signed
+        \\           offers. Exact model match, context headroom (used+reserve
+        \\           <= context_limit), capacity (in_flight < concurrency;
+        \\           unknown capacity excluded), price ceiling (opt-in), warm
+        \\           preference, sticky multi-turn (session -> worker binding
+        \\           persisted atomically). Never a silent reroute or model
+        \\           switch. Exit 0 scheduled (prints worker_key/offer_id/
+        \\           endpoint/is_sticky/is_warm_preference/context_headroom/
+        \\           queue_class); 3 structured capacity error (per-reason
+        \\           exclusion breakdown + retry_after_epoch +
+        \\           all_capacity_only); 1 bad args/offer file.
         \\  daemon [--port p] [--bt-port p] [--route direct|proxy|tor|i2p] [--socks url]
         \\         [--i2p-sam host:port] [--download-dir d] [--token tok] [--parent-pid pid]
         \\         [--tor-control host:port] [--tor-cookie path] [--tor-onion-port p]
@@ -4079,6 +4100,291 @@ fn cmdOfferLiveness(
     try stdout.print("detail:       {s}\n", .{probe.detail});
     try stdout.flush();
     if (!probe.alive) std.process.exit(3);
+}
+
+// -------------------------------------------------------------------------
+// `carl schedule` — the scheduling engine over a pool of signed offers
+// (spec §5 "Schedule", Stage 3): explicit model + verification mode, context/
+// capacity/price-ceiling filters, warm-worker preference, sticky multi-turn,
+// structured capacity errors, never a silent reroute or model switch.
+// -------------------------------------------------------------------------
+
+fn cmdSchedule(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    const usage =
+        \\usage: carl schedule --model-digest HEX64 --offer offer.btr [--offer ...]
+        \\           [--verification-profile TOKEN] [--run-profile-id HEX64]
+        \\           [--tool NAME]... [--context-used N] [--output-reserve N]
+        \\           [--billing free|paid] [--price-ceiling N] [--currency CODE]
+        \\           [--capacity HEX64=N]... [--warm HEX64]...
+        \\           [--queue interactive|batch] [--session-key HEX64] [--sticky-file PATH]
+        \\
+    ;
+    var model_digest: [32]u8 = undefined;
+    if (!hexToArr(&model_digest, parseFlag(extra_args, "--model-digest") orelse {
+        log.err("schedule: --model-digest required (64 hex chars)\n{s}", .{usage});
+        std.process.exit(1);
+    })) {
+        log.err("schedule: --model-digest must be 64 lowercase hex chars", .{});
+        std.process.exit(1);
+    }
+    const verification_profile = parseFlag(extra_args, "--verification-profile") orelse "standard";
+    var run_profile_id: ?[32]u8 = null;
+    if (parseFlag(extra_args, "--run-profile-id")) |s| {
+        var rpid: [32]u8 = undefined;
+        if (!hexToArr(&rpid, s)) {
+            log.err("schedule: --run-profile-id must be 64 lowercase hex chars", .{});
+            std.process.exit(1);
+        }
+        run_profile_id = rpid;
+    }
+    // Required tools: repeatable, sorted + deduped (the engine demands
+    // canonical order — malformed policy fails closed).
+    const tool_args = try parseFlagAll(extra_args, "--tool", allocator);
+    defer allocator.free(tool_args);
+    var tools: std.ArrayList([]const u8) = .empty;
+    defer tools.deinit(allocator);
+    for (tool_args) |t| {
+        var dup = false;
+        for (tools.items) |e| {
+            if (std.mem.eql(u8, e, t)) dup = true;
+        }
+        if (!dup) try tools.append(allocator, t);
+    }
+    std.mem.sort([]const u8, tools.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+
+    const context_used = std.fmt.parseUnsigned(u64, parseFlag(extra_args, "--context-used") orelse "0", 10) catch {
+        log.err("schedule: --context-used must be a number", .{});
+        std.process.exit(1);
+    };
+    const output_reserve = std.fmt.parseUnsigned(u64, parseFlag(extra_args, "--output-reserve") orelse "512", 10) catch {
+        log.err("schedule: --output-reserve must be a number", .{});
+        std.process.exit(1);
+    };
+
+    // Billing: opt-in. free (default) admits price==0 offers only; paid
+    // admits price <= ceiling AND currency match.
+    var billing: carl.scheduler.Billing = .free_only;
+    if (parseFlag(extra_args, "--billing")) |b| {
+        if (std.mem.eql(u8, b, "free")) {
+            billing = .free_only;
+        } else if (std.mem.eql(u8, b, "paid")) {
+            const ceiling = std.fmt.parseUnsigned(u64, parseFlag(extra_args, "--price-ceiling") orelse {
+                log.err("schedule: --billing paid requires --price-ceiling N", .{});
+                std.process.exit(1);
+            }, 10) catch {
+                log.err("schedule: --price-ceiling must be a number", .{});
+                std.process.exit(1);
+            };
+            const currency = parseFlag(extra_args, "--currency") orelse {
+                log.err("schedule: --billing paid requires --currency CODE", .{});
+                std.process.exit(1);
+            };
+            billing = .{ .paid = .{ .ceiling_micro = ceiling, .currency = currency } };
+        } else {
+            log.err("schedule: --billing must be free|paid", .{});
+            std.process.exit(1);
+        }
+    }
+
+    var queue_class: carl.scheduler.QueueClass = .interactive;
+    if (parseFlag(extra_args, "--queue")) |q| {
+        if (std.mem.eql(u8, q, "batch")) {
+            queue_class = .batch;
+        } else if (!std.mem.eql(u8, q, "interactive")) {
+            log.err("schedule: --queue must be interactive|batch", .{});
+            std.process.exit(1);
+        }
+    }
+
+    // Sticky session: session key (high entropy) + the persisted sticky map
+    // file. Missing file = no prior binding (first turn of the session).
+    var sticky_session_key: ?[32]u8 = null;
+    var sticky_file: ?[]const u8 = null;
+    if (parseFlag(extra_args, "--session-key")) |s| {
+        var sk: [32]u8 = undefined;
+        if (!hexToArr(&sk, s)) {
+            log.err("schedule: --session-key must be 64 lowercase hex chars", .{});
+            std.process.exit(1);
+        }
+        sticky_session_key = sk;
+        sticky_file = parseFlag(extra_args, "--sticky-file") orelse {
+            log.err("schedule: --session-key requires --sticky-file PATH", .{});
+            std.process.exit(1);
+        };
+    } else if (parseFlag(extra_args, "--sticky-file") != null) {
+        log.err("schedule: --sticky-file requires --session-key", .{});
+        std.process.exit(1);
+    }
+    var sticky_map = carl.scheduler.emptyStickyMap;
+    // Ownership: the decoded/rebound map is freed exactly once at scope exit
+    // (a DebugAllocator leak here would abort the exit path BEFORE buffered
+    // stdout flushes -- output silently lost under redirection).
+    var sticky_loaded = false;
+    defer if (sticky_loaded) sticky_map.deinit(allocator);
+    var sticky_worker_key: ?[32]u8 = null;
+    if (sticky_file) |path| {
+        if (std.Io.Dir.cwd().access(io, path, .{})) {
+            const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 22)) catch |err| {
+                log.err("schedule: cannot read --sticky-file '{s}': {}", .{ path, err });
+                std.process.exit(1);
+            };
+            defer allocator.free(data);
+            sticky_map = carl.scheduler.decodeStickyMap(allocator, data) catch |err| {
+                log.err("schedule: '{s}' is not a valid sticky map: {}", .{ path, err });
+                std.process.exit(1);
+            };
+            sticky_loaded = true;
+            if (sticky_session_key) |sk| sticky_worker_key = sticky_map.lookup(sk);
+        } else |_| {}
+    }
+
+    // Candidate pool: decode every --offer file (decode errors = explicit rc1,
+    // never silently dropped — a malformed offer in the pool must be visible).
+    const offer_paths = try parseFlagAll(extra_args, "--offer", allocator);
+    defer allocator.free(offer_paths);
+    if (offer_paths.len == 0) {
+        log.err("schedule: at least one --offer <offer.btr> required\n{s}", .{usage});
+        std.process.exit(1);
+    }
+    var offers: std.ArrayList(carl.offer.WorkerOffer) = .empty;
+    defer {
+        for (offers.items) |*o| o.deinit(allocator);
+        offers.deinit(allocator);
+    }
+    for (offer_paths) |path| {
+        const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 20)) catch |err| {
+            log.err("schedule: cannot read offer '{s}': {}", .{ path, err });
+            std.process.exit(1);
+        };
+        defer allocator.free(data);
+        const o = carl.offer.decodeOffer(allocator, data) catch |err| {
+            log.err("schedule: '{s}' is not a valid worker offer: {}", .{ path, err });
+            std.process.exit(1);
+        };
+        try offers.append(allocator, o);
+    }
+
+    // Live state per worker: --capacity HEX64=N sets in_flight; --warm HEX64
+    // marks warm. Workers with no --capacity entry are unknown-capacity and
+    // excluded by the engine (fail closed — never a silent assumption).
+    const capacity_args = try parseFlagAll(extra_args, "--capacity", allocator);
+    defer allocator.free(capacity_args);
+    const warm_args = try parseFlagAll(extra_args, "--warm", allocator);
+    defer allocator.free(warm_args);
+    // Per-offer state slots (index-aligned with `offers`; null = unknown
+    // capacity -> the engine excludes that candidate, fail closed).
+    var states = try allocator.alloc(?carl.scheduler.WorkerState, offers.items.len);
+    defer allocator.free(states);
+    @memset(states, null);
+    for (offers.items, 0..) |o, oi| {
+        for (capacity_args) |cap| {
+            const eq = std.mem.lastIndexOfScalar(u8, cap, '=') orelse continue;
+            if (eq != 64) continue;
+            var cap_key: [32]u8 = undefined;
+            if (!hexToArr(&cap_key, cap[0..64])) continue;
+            if (!std.mem.eql(u8, &cap_key, &o.worker_key)) continue;
+            const n = std.fmt.parseUnsigned(u64, cap[65..], 10) catch continue;
+            var is_warm = false;
+            for (warm_args) |w| {
+                var wkey: [32]u8 = undefined;
+                if (hexToArr(&wkey, w) and std.mem.eql(u8, &wkey, &o.worker_key)) {
+                    is_warm = true;
+                    break;
+                }
+            }
+            states[oi] = .{
+                .worker_key = o.worker_key,
+                .in_flight_jobs = n,
+                .is_warm = is_warm,
+            };
+        }
+    }
+
+    const request = carl.scheduler.Request{
+        .model_digest = model_digest,
+        .verification_profile = verification_profile,
+        .run_profile_id = run_profile_id,
+        .context_used_tokens = context_used,
+        .output_reserve = output_reserve,
+        .required_tools = tools.items,
+        .billing = billing,
+        .sticky_session_key = sticky_session_key,
+        .sticky_worker_key = sticky_worker_key,
+        .queue_class = queue_class,
+    };
+
+    const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+    var cands: std.ArrayList(carl.scheduler.Candidate) = .empty;
+    defer cands.deinit(allocator);
+    for (offers.items, 0..) |*o, i| {
+        try cands.append(allocator, .{ .offer = o, .state = if (states[i]) |*s| s else null });
+    }
+
+    var report: ?*carl.scheduler.CapacityReport = null;
+    const selection = carl.scheduler.scheduleRequest(allocator, request, cands.items, now, &report) catch |err| switch (err) {
+        error.CapacityExhausted => {
+            // Structured capacity error: full exclusion breakdown + retry info
+            // (never a generic spinner, never "try a different model").
+            if (report) |rep| {
+                defer {
+                    rep.deinit(allocator);
+                    allocator.destroy(rep);
+                }
+                try stdout.print("capacity_exhausted: true\n", .{});
+                try stdout.print("total_candidates:   {d}\n", .{rep.total});
+                for (rep.excluded) |e| {
+                    try stdout.print("excluded:           {s}={d}\n", .{ e.reason.token(), e.count });
+                }
+                if (rep.retry_after_epoch) |rae| {
+                    try stdout.print("retry_after_epoch:  {d}\n", .{rae});
+                }
+                try stdout.print("all_capacity_only:   {s}\n", .{if (rep.all_model_matches_were_capacity) "true" else "false"});
+                try stdout.flush();
+                std.process.exit(3);
+            }
+            log.err("schedule: no admissible worker (no breakdown requested)", .{});
+            std.process.exit(3);
+        },
+        else => |e| return e,
+    };
+
+    // Success: record the sticky binding (session -> chosen worker) and
+    // persist the map atomically so multi-turn stickiness survives restarts.
+    if (sticky_session_key) |sk| {
+        if (sticky_file) |path| {
+            const updated = try sticky_map.bind(allocator, sk, selection.chosen.worker_key, now);
+            if (sticky_loaded) sticky_map.deinit(allocator);
+            sticky_map = updated;
+            sticky_loaded = true;
+            const wire = try carl.scheduler.encodeStickyMap(allocator, sticky_map);
+            defer allocator.free(wire);
+            try carl.mirror.writeFileAtomic(io, path, wire);
+        }
+    }
+
+    var wk_hex: [64]u8 = undefined;
+    carl.secp.toHex(&selection.chosen.worker_key, &wk_hex);
+    const offer_id = try carl.offer.offerId(selection.chosen.*, allocator);
+    var oid_hex: [64]u8 = undefined;
+    carl.secp.toHex(&offer_id, &oid_hex);
+    try stdout.print("scheduled:          true\n", .{});
+    try stdout.print("worker_key:         {s}\n", .{&wk_hex});
+    try stdout.print("offer_id:           {s}\n", .{&oid_hex});
+    try stdout.print("endpoint:           {s}\n", .{selection.chosen.endpoint});
+    try stdout.print("is_sticky:          {s}\n", .{if (selection.is_sticky) "true" else "false"});
+    try stdout.print("is_warm_preference: {s}\n", .{if (selection.is_warm_preference) "true" else "false"});
+    try stdout.print("context_headroom:   {d}\n", .{selection.context_headroom});
+    try stdout.print("queue_class:        {s}\n", .{selection.queue_class.token()});
+    try stdout.flush();
 }
 
 fn hexToArrUnused() void {}

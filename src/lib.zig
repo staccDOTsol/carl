@@ -44,6 +44,7 @@ pub const hf_catalog = @import("hf_catalog.zig");
 pub const anchor = @import("anchor.zig");
 pub const rungate = @import("rungate.zig");
 pub const offer = @import("offer.zig");
+pub const scheduler = @import("scheduler.zig");
 
 test {
     _ = bencode;
@@ -91,5 +92,6 @@ test {
     _ = anchor;
     _ = rungate;
     _ = offer;
+    _ = scheduler;
     _ = @import("integration_test.zig");
 }
