@@ -679,6 +679,329 @@ pub fn run(opts: Options) RunError!Report {
     };
 }
 
+// ---------------------------------------------------------------------------
+// HF cache adoption (zero-redownload reuse; spec S3 line 35)
+// ---------------------------------------------------------------------------
+
+/// Cache outcome for one manifest entry.
+pub const CacheOutcome = enum {
+    /// Cache file verified + admitted to content-addressed store.
+    adopted,
+    /// Object already existed in store; admission record bound.
+    already,
+    /// No cache file for this path (run-gate will fetch from mirror).
+    missing,
+    /// Cache file exists but length/SHA disagree with manifest (corrupt).
+    corrupt,
+};
+
+pub const CacheEntryReport = struct {
+    path: []const u8, // borrowed from release.entries
+    byte_length: u64,
+    sha256_hex: [64]u8,
+    outcome: CacheOutcome,
+    /// Owned; path to cache file or object (depends on outcome).
+    detail_path: []u8,
+};
+
+pub const CacheReport = struct {
+    release: manifest.Release,
+    manifest_digest: [32]u8,
+    entries: []CacheEntryReport,
+    adopted_count: usize = 0,
+    already_count: usize = 0,
+    missing_count: usize = 0,
+    corrupt_count: usize = 0,
+
+    pub fn deinit(self: CacheReport, allocator: Allocator) void {
+        self.release.deinit(allocator);
+        for (self.entries) |e| allocator.free(e.detail_path);
+        allocator.free(self.entries);
+    }
+};
+
+pub const CacheAdoptOptions = struct {
+    io: std.Io,
+    allocator: Allocator,
+    now: i64,
+    /// Manifest ENVELOPE bytes (what a mirror serves at /manifest.btr).
+    envelope_bytes: []const u8,
+    /// Active operator trust record (caller owns; loadActive or a test build).
+    trust_record: *const trust.TrustRecord,
+    /// Content-addressed admission store (created if missing).
+    store_dir: []const u8,
+    /// HF cache root (e.g. ~/.cache/huggingface or a test fixture dir).
+    cache_root: []const u8,
+};
+
+/// Build the HF cache repo directory name: "fixture/e2e-payload" →
+/// "models--fixture--e2e-payload" (HF cache layout).
+pub fn cacheRepoDirName(allocator: Allocator, repo_id: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "models--");
+    for (repo_id) |c| {
+        if (c == '/') {
+            try out.appendSlice(allocator, "--");
+        } else {
+            try out.append(allocator, c);
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Build the cache snapshot path: <cache_root>/<repo_dir>/snapshots/<rev>/<rel_path>.
+pub fn cacheSnapshotPath(
+    allocator: Allocator,
+    cache_root: []const u8,
+    repo_dir_name: []const u8,
+    revision: []const u8,
+    rel_path: []const u8,
+) ![]u8 {
+    const snap_base = try std.fs.path.join(allocator, &.{ cache_root, repo_dir_name, "snapshots", revision });
+    defer allocator.free(snap_base);
+    return std.fs.path.join(allocator, &.{ snap_base, rel_path });
+}
+
+/// Adopt existing verified HF cache bytes into the content-addressed store.
+/// Zero-redownload: cache file length + SHA-256 checked against manifest,
+/// then atomic copy to <store>/objects/<sha256> + admission record.
+pub fn adoptFromCache(opts: CacheAdoptOptions) RunError!CacheReport {
+    const a = opts.allocator;
+    const io = opts.io;
+    const cwd = std.Io.Dir.cwd();
+
+    // 1) Trusted manifest (sig + pinned signer).
+    var release = try resolveTrustedManifest(a, opts.envelope_bytes, opts.trust_record.*);
+    errdefer release.deinit(a);
+    const manifest_digest = try manifest.digest(a, release);
+
+    // 2) Store layout.
+    try ensureStoreDirs(io, opts.store_dir, a);
+
+    // 3) Per-entry cache check + adopt.
+    var entries = std.ArrayList(CacheEntryReport).empty;
+    errdefer {
+        for (entries.items) |e| a.free(e.detail_path);
+        entries.deinit(a);
+    }
+    var adopted_count: usize = 0;
+    var already_count: usize = 0;
+    var missing_count: usize = 0;
+    var corrupt_count: usize = 0;
+
+    const repo_dir = try cacheRepoDirName(a, release.repo_id);
+    defer a.free(repo_dir);
+
+    for (release.entries) |entry| {
+        var digest_hex: [64]u8 = undefined;
+        secp.toHex(&entry.sha256, &digest_hex);
+        const obj_path = try objectPath(opts.store_dir, digest_hex, a);
+        const adm_path = try admissionPath(opts.store_dir, digest_hex, a);
+
+        // Check if object already exists.
+        const obj_stat = cwd.statFile(io, obj_path, .{}) catch null;
+        if (obj_stat) |st| {
+            if (st.kind != .file or st.size != entry.byte_length) {
+                // Name says digest D, bytes say otherwise → corrupt: quarantine.
+                quarantineObject(io, a, opts.store_dir, digest_hex);
+                a.free(obj_path);
+                a.free(adm_path);
+                return error.HashMismatch;
+            }
+            const admission = loadAdmission(io, a, adm_path);
+            if (admission) |adm| {
+                // Admission binds digest+length+path; verify it describes THIS entry.
+                const binds = std.mem.eql(u8, &adm.sha256, &entry.sha256) and
+                    adm.byte_length == entry.byte_length and
+                    std.mem.eql(u8, adm.path, entry.path);
+                if (!binds) {
+                    var bad = adm;
+                    bad.deinit(a);
+                    quarantineObject(io, a, opts.store_dir, digest_hex);
+                    a.free(obj_path);
+                    a.free(adm_path);
+                    return error.HashMismatch;
+                }
+                // Strict default: re-verify the stored bytes even when the
+                // admission record binds (an object can be corrupted in place).
+                var obj_got: [32]u8 = undefined;
+                hashFile(io, obj_path, a, &obj_got) catch {
+                    var bad2 = adm;
+                    bad2.deinit(a);
+                    quarantineObject(io, a, opts.store_dir, digest_hex);
+                    a.free(obj_path);
+                    a.free(adm_path);
+                    return error.HashMismatch;
+                };
+                if (!std.mem.eql(u8, &obj_got, &entry.sha256)) {
+                    var bad3 = adm;
+                    bad3.deinit(a);
+                    quarantineObject(io, a, opts.store_dir, digest_hex);
+                    a.free(obj_path);
+                    a.free(adm_path);
+                    return error.HashMismatch;
+                }
+                // Object verified + admission bound → already (no cache check needed).
+                var adm2 = adm;
+                adm2.deinit(a);
+                already_count += 1;
+                try entries.append(a, .{
+                    .path = entry.path,
+                    .byte_length = entry.byte_length,
+                    .sha256_hex = digest_hex,
+                    .outcome = .already,
+                    .detail_path = obj_path,
+                });
+                continue;
+            }
+            // Orphan object (no admission record): untrusted bytes — verify by
+            // hashing, then adopt with a fresh record.
+            var got: [32]u8 = undefined;
+            hashFile(io, obj_path, a, &got) catch {
+                quarantineObject(io, a, opts.store_dir, digest_hex);
+                a.free(obj_path);
+                a.free(adm_path);
+                return error.HashMismatch;
+            };
+            if (!std.mem.eql(u8, &got, &entry.sha256)) {
+                quarantineObject(io, a, opts.store_dir, digest_hex);
+                a.free(obj_path);
+                a.free(adm_path);
+                return error.HashMismatch;
+            }
+            try writeAdmission(io, a, opts.store_dir, digest_hex, .{
+                .path = entry.path,
+                .byte_length = entry.byte_length,
+                .sha256 = entry.sha256,
+                .manifest_digest = manifest_digest,
+                .admitted_at = opts.now,
+                .source = "orphan-verified",
+            });
+            a.free(adm_path);
+            already_count += 1;
+            try entries.append(a, .{
+                .path = entry.path,
+                .byte_length = entry.byte_length,
+                .sha256_hex = digest_hex,
+                .outcome = .already,
+                .detail_path = obj_path,
+            });
+            continue;
+        }
+        a.free(adm_path);
+
+        // Object missing: check cache.
+        const cache_path = try cacheSnapshotPath(a, opts.cache_root, repo_dir, release.upstream_revision, entry.path);
+        defer a.free(cache_path);
+        const cache_stat = cwd.statFile(io, cache_path, .{}) catch null;
+        if (cache_stat == null or cache_stat.?.kind != .file) {
+            // No cache file → missing (run-gate will fetch from mirror).
+            missing_count += 1;
+            try entries.append(a, .{
+                .path = entry.path,
+                .byte_length = entry.byte_length,
+                .sha256_hex = digest_hex,
+                .outcome = .missing,
+                .detail_path = try a.dupe(u8, cache_path),
+            });
+            continue;
+        }
+
+        // Cache file exists: verify length + SHA-256 before adopting.
+        var got: [32]u8 = undefined;
+        hashFile(io, cache_path, a, &got) catch {
+            // Cache file unreadable → treat as corrupt.
+            corrupt_count += 1;
+            try entries.append(a, .{
+                .path = entry.path,
+                .byte_length = entry.byte_length,
+                .sha256_hex = digest_hex,
+                .outcome = .corrupt,
+                .detail_path = try a.dupe(u8, cache_path),
+            });
+            continue;
+        };
+        const cst = cwd.statFile(io, cache_path, .{}) catch {
+            corrupt_count += 1;
+            try entries.append(a, .{
+                .path = entry.path,
+                .byte_length = entry.byte_length,
+                .sha256_hex = digest_hex,
+                .outcome = .corrupt,
+                .detail_path = try a.dupe(u8, cache_path),
+            });
+            continue;
+        };
+        if (cst.size != entry.byte_length or !std.mem.eql(u8, &got, &entry.sha256)) {
+            // Cache file corrupt (length or SHA mismatch).
+            corrupt_count += 1;
+            try entries.append(a, .{
+                .path = entry.path,
+                .byte_length = entry.byte_length,
+                .sha256_hex = digest_hex,
+                .outcome = .corrupt,
+                .detail_path = try a.dupe(u8, cache_path),
+            });
+            continue;
+        }
+
+        // Cache verified: atomic copy to objects/<sha256> + admission record.
+        var tmp_name: [std.fs.max_path_bytes]u8 = undefined;
+        const tmp = std.fmt.bufPrint(&tmp_name, "{s}/{s}.adopt.tmp", .{ opts.store_dir, OBJECTS_DIR }) catch return error.IoFailed;
+        std.Io.Dir.copyFile(cwd, cache_path, cwd, tmp, io, .{ .replace = true }) catch {
+            deleteFileBestEffort(io, tmp);
+            return error.IoFailed;
+        };
+        // Double-check tmp ( paranoia: copyFile could have been interrupted).
+        var tmp_got: [32]u8 = undefined;
+        hashFile(io, tmp, a, &tmp_got) catch {
+            deleteFileBestEffort(io, tmp);
+            return error.IoFailed;
+        };
+        const tst = cwd.statFile(io, tmp, .{}) catch {
+            deleteFileBestEffort(io, tmp);
+            return error.IoFailed;
+        };
+        if (tst.size != entry.byte_length or !std.mem.eql(u8, &tmp_got, &entry.sha256)) {
+            deleteFileBestEffort(io, tmp);
+            return error.IoFailed;
+        }
+        // Verified: atomic rename to object path + admission.
+        std.Io.Dir.rename(cwd, tmp, cwd, obj_path, io) catch {
+            deleteFileBestEffort(io, tmp);
+            a.free(obj_path);
+            return error.IoFailed;
+        };
+        try writeAdmission(io, a, opts.store_dir, digest_hex, .{
+            .path = entry.path,
+            .byte_length = entry.byte_length,
+            .sha256 = entry.sha256,
+            .manifest_digest = manifest_digest,
+            .admitted_at = opts.now,
+            .source = "hf-cache",
+        });
+        adopted_count += 1;
+        try entries.append(a, .{
+            .path = entry.path,
+            .byte_length = entry.byte_length,
+            .sha256_hex = digest_hex,
+            .outcome = .adopted,
+            .detail_path = obj_path,
+        });
+    }
+
+    return .{
+        .release = release,
+        .manifest_digest = manifest_digest,
+        .entries = try entries.toOwnedSlice(a),
+        .adopted_count = adopted_count,
+        .already_count = already_count,
+        .missing_count = missing_count,
+        .corrupt_count = corrupt_count,
+    };
+}
+
 // ===========================================================================
 // Tests
 // ===========================================================================
@@ -1419,4 +1742,196 @@ test "gate: url path encoding escapes unsafe bytes" {
     const s = try encodeUrlPath(testing.allocator, "x\x01y");
     defer testing.allocator.free(s);
     try testing.expectEqualStrings("x%01y", s);
+}
+
+fn carl_rungate_opts(a: Allocator, f: *const Fixture, store: []const u8, cache: []const u8) CacheAdoptOptions {
+    return .{
+        .io = testing.io,
+        .allocator = a,
+        .now = 2000,
+        .envelope_bytes = f.envelope,
+        .trust_record = &f.trust_rec,
+        .store_dir = store,
+        .cache_root = cache,
+    };
+}
+
+test "hf-adopt: cacheRepoDirName maps repo id to HF cache layout" {
+    const a = testing.allocator;
+    const d1 = try cacheRepoDirName(a, "test/repo");
+    defer a.free(d1);
+    try testing.expectEqualStrings("models--test--repo", d1);
+    const d2 = try cacheRepoDirName(a, "org/model-name");
+    defer a.free(d2);
+    try testing.expectEqualStrings("models--org--model-name", d2);
+}
+
+test "hf-adopt: verified cache bytes adopted; rerun says already; corrupt cache rejected" {
+    try secp.init(testing.io);
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f = try buildFixture(a);
+    defer freeFixture(a, &f);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(store);
+    const cache = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(cache);
+
+    // HF cache layout: <cache>/models--test--repo/snapshots/<rev>/<path>
+    const rev = f.release.upstream_revision;
+    const snap_dir = try std.fs.path.join(a, &.{ cache, "models--test--repo", "snapshots", rev });
+    try std.Io.Dir.cwd().createDirPath(testing.io, snap_dir);
+    const cache_a = try std.fs.path.join(a, &.{ snap_dir, "model.bin" });
+    const cache_b = try std.fs.path.join(a, &.{ snap_dir, "notes.txt" });
+    try writeFileBytes(testing.io, cache_a, f.file_a);
+    try writeFileBytes(testing.io, cache_b, f.file_b);
+
+    const opts = carl_rungate_opts(a, &f, store, cache);
+    var rep = try adoptFromCache(opts);
+    defer rep.deinit(a);
+    try testing.expectEqual(@as(usize, 2), rep.adopted_count);
+    try testing.expectEqual(@as(usize, 0), rep.already_count);
+    try testing.expectEqual(@as(usize, 0), rep.missing_count);
+    try testing.expectEqual(@as(usize, 0), rep.corrupt_count);
+
+    // Objects landed content-addressed with hf-cache admissions.
+    for (rep.entries) |e| {
+        try testing.expectEqual(CacheOutcome.adopted, e.outcome);
+        var got: [32]u8 = undefined;
+        try hashFile(testing.io, e.detail_path, a, &got);
+        const want_entry = if (std.mem.eql(u8, e.path, "model.bin"))
+            sha256OneShot(f.file_a)
+        else
+            sha256OneShot(f.file_b);
+        try testing.expectEqualSlices(u8, &want_entry, &got);
+        var hex: [64]u8 = undefined;
+        secp.toHex(&want_entry, &hex);
+        const adm_path = try admissionPath(store, hex, a);
+        defer a.free(adm_path);
+        const adm = loadAdmission(testing.io, a, adm_path) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("hf-cache", adm.source);
+        try testing.expectEqualSlices(u8, &f.digest, &adm.manifest_digest);
+        var adm2 = adm;
+        adm2.deinit(a);
+    }
+
+    // Rerun: objects exist + admissions bound → already (idempotent, no re-copy).
+    var rep2 = try adoptFromCache(opts);
+    defer rep2.deinit(a);
+    try testing.expectEqual(@as(usize, 0), rep2.adopted_count);
+    try testing.expectEqual(@as(usize, 2), rep2.already_count);
+
+    // Zero-redownload: the run gate admits from the store with NO fetch bases.
+    const no_src = fixtureOptions(a, testing.io, &f, store, .{ .fetch_bases = &.{} });
+    var greP = try run(no_src);
+    defer greP.deinit(a);
+    try testing.expectEqual(@as(usize, 2), greP.adopted_count);
+    try testing.expectEqual(@as(usize, 0), greP.fetched_count);
+
+    // Corrupt cache bytes (same length, wrong content) → corrupt, never adopted.
+    var tmp2 = testing.tmpDir(.{});
+    defer tmp2.cleanup();
+    const store2 = try tmp2.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(store2);
+    const cache2 = try tmp2.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(cache2);
+    const snap2 = try std.fs.path.join(a, &.{ cache2, "models--test--repo", "snapshots", rev });
+    try std.Io.Dir.cwd().createDirPath(testing.io, snap2);
+    const bad_a = try std.fs.path.join(a, &.{ snap2, "model.bin" });
+    const corrupt = try a.alloc(u8, f.file_a.len);
+    @memcpy(corrupt[0..7], "BADC0RE");
+    @memset(corrupt[7..], 'z');
+    try writeFileBytes(testing.io, bad_a, corrupt);
+    const good_b = try std.fs.path.join(a, &.{ snap2, "notes.txt" });
+    try writeFileBytes(testing.io, good_b, f.file_b);
+
+    const opts2 = carl_rungate_opts(a, &f, store2, cache2);
+    var rep3 = try adoptFromCache(opts2);
+    defer rep3.deinit(a);
+    try testing.expectEqual(@as(usize, 1), rep3.corrupt_count);
+    try testing.expectEqual(@as(usize, 1), rep3.adopted_count); // notes.txt still adopted
+    // The corrupt entry's object was never admitted.
+    var hex_bad: [64]u8 = undefined;
+    secp.toHex(&sha256OneShot(f.file_a), &hex_bad);
+    const bad_obj = try objectPath(store2, hex_bad, a);
+    defer a.free(bad_obj);
+    const bs = std.Io.Dir.cwd().statFile(testing.io, bad_obj, .{}) catch null;
+    try testing.expect(bs == null);
+
+    // Missing cache file → missing (run-gate would fetch it later).
+    var tmp3 = testing.tmpDir(.{});
+    defer tmp3.cleanup();
+    const store3 = try tmp3.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(store3);
+    const cache3 = try tmp3.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(cache3);
+    const opts3 = carl_rungate_opts(a, &f, store3, cache3);
+    var rep4 = try adoptFromCache(opts3);
+    defer rep4.deinit(a);
+    try testing.expectEqual(@as(usize, 2), rep4.missing_count);
+    try testing.expectEqual(@as(usize, 0), rep4.adopted_count);
+}
+
+test "hf-adopt: untrusted signer rejected; tampered envelope rejected" {
+    try secp.init(testing.io);
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f = try buildFixture(a);
+    defer freeFixture(a, &f);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(store);
+
+    // Trust record that does NOT pin the mirror signer.
+    const rand_sk: secp.SecretKey = .{0x42} ** 32;
+    const rand_pk = try secp.publicKeyFromSecret(rand_sk);
+    const rk = try a.alloc(secp.PublicKey, 0);
+    const tk = try a.alloc(trust.TrustKey, 1);
+    tk[0] = .{ .key = rand_pk, .added_at = 900 };
+    var neg_rec = trust.TrustRecord{
+        .version = 1,
+        .key_epoch = 1,
+        .published_at = 900,
+        .expires_at = 4102444800,
+        .signer = rand_pk,
+        .trust_keys = tk,
+        .revoked = rk,
+        .signature = undefined,
+    };
+    neg_rec.signature = try trust.sign(neg_rec, a, rand_sk);
+    var opts = carl_rungate_opts(a, &f, store, "/nonexistent-cache");
+    opts.trust_record = &neg_rec;
+    if (adoptFromCache(opts)) |*rep| {
+        rep.deinit(a);
+        return error.TestExpectedError;
+    } else |err| try testing.expect(err == error.UntrustedSigner);
+
+    // Tampered envelope domain tag → BadEnvelope (decode fails closed).
+    var tampered = try a.dupe(u8, f.envelope);
+    tampered[20] ^= 0xFF;
+    var opts2 = carl_rungate_opts(a, &f, store, "/nonexistent-cache");
+    opts2.envelope_bytes = tampered;
+    if (adoptFromCache(opts2)) |*rep| {
+        rep.deinit(a);
+        return error.TestExpectedError;
+    } else |err| try testing.expect(err == error.BadEnvelope);
+
+    // Well-formed envelope with a bogus signature → BadSignature.
+    const manifest_bytes = try manifest.canonicalBytes(a, f.release);
+    defer a.free(manifest_bytes);
+    const bad_env = try mirror.encodeEnvelope(a, manifest_bytes, .{0} ** 64);
+    defer a.free(bad_env);
+    var opts3 = carl_rungate_opts(a, &f, store, "/nonexistent-cache");
+    opts3.envelope_bytes = bad_env;
+    if (adoptFromCache(opts3)) |*rep| {
+        rep.deinit(a);
+        return error.TestExpectedError;
+    } else |err| try testing.expect(err == error.BadSignature);
 }

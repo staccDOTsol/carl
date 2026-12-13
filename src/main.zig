@@ -211,6 +211,8 @@ pub fn main(init: std.process.Init) !void {
         try cmdHfShow(init.io, allocator, stdout, args[2..]);
     } else if (std.mem.eql(u8, command, "hf-avail")) {
         try cmdHfAvail(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "hf-adopt")) {
+        try cmdHfAdopt(init.io, nostr_ctx, allocator, stdout, args[2..]);
     } else if (std.mem.eql(u8, command, "anchor-root")) {
         try cmdAnchorRoot(init.io, allocator, stdout, args[2..]);
     } else if (std.mem.eql(u8, command, "anchor-proof")) {
@@ -363,6 +365,19 @@ fn printUsage(io: std.Io) void {
         \\           permits NEW redistribution; already-reseeded bytes are
         \\           not recalled. Exit 0 if every queried repo is
         \\           available, else 3 (run-gate consumable).
+        \\  hf-adopt --manifest <envelope.btr> --cache <hf-cache-root>
+        \\           --store <dir> [--trust-record <record.btr>]
+        \\           zero-redownload reuse (spec S3): adopt EXISTING
+        \\           verified HF cache bytes (HF layout:
+        \\           <cache>/models--<org>--<name>/snapshots/<rev>/<path>)
+        \\           into the content-addressed object store. Cache bytes
+        \\           are length+SHA-256 verified against the TRUSTED
+        \\           manifest (envelope signature + pinned signer), then
+        \\           atomically admitted as immutable objects with a
+        \\           source=hf-cache admission record — the mutable cache
+        \\           path is never trusted or mutated. The run gate then
+        \\           adopts them with zero re-download. Corrupt cache
+        \\           bytes are reported and never admitted (exit 1).
         \\  anchor-root <manifest.btr>... [--network mainnet|regtest]
         \\           build the Qwencoin batch commitment: domain-separated
         \\           leaves (SHA-256 of each canonical manifest digest),
@@ -3590,6 +3605,121 @@ fn cmdRunGate(
         try stdout.print("profile:  runner={s} (release digest bound)\n", .{rep.profile_runner});
     }
     try stdout.print("RUN_GATE_OK\n", .{});
+    // MUST flush before any process.exit (buffered writer).
+    try stdout.flush();
+}
+
+/// `carl hf-adopt` — zero-redownload reuse (spec S3 / Stage 2): adopt
+/// existing verified HF cache bytes into the content-addressed object store
+/// so the run gate reuses them without re-downloading.
+fn cmdHfAdopt(
+    io: std.Io,
+    ctx: carl.nostr_config.Context,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    args: []const [:0]const u8,
+) !void {
+    const usage = "usage: carl hf-adopt --manifest <envelope.btr> --cache <hf-cache-root> --store <dir> [--trust-record <record.btr>]";
+    const manifest_path = parseFlag(args, "--manifest") orelse {
+        log.err("{s}", .{usage});
+        std.process.exit(1);
+    };
+    const cache_root = parseFlag(args, "--cache") orelse {
+        log.err("{s}", .{usage});
+        std.process.exit(1);
+    };
+    const store_dir = parseFlag(args, "--store") orelse {
+        log.err("{s}", .{usage});
+        std.process.exit(1);
+    };
+
+    const envelope_bytes = readAnchorFile(io, allocator, manifest_path, "manifest envelope");
+    defer allocator.free(envelope_bytes);
+
+    // Trust record: explicit file (must decode, validate, and verify) or the
+    // active store / bundled pinned root (same resolution as run-gate).
+    var trust_rec: carl.trust.TrustRecord = undefined;
+    var trust_source: []const u8 = "?";
+    if (parseFlag(args, "--trust-record")) |tp| {
+        const tb = readAnchorFile(io, allocator, tp, "trust record");
+        defer allocator.free(tb);
+        trust_rec = carl.trust.decode(allocator, tb) catch |err| {
+            log.err("hf-adopt: bad trust record '{s}': {}", .{ tp, err });
+            std.process.exit(1);
+        };
+        carl.trust.validate(trust_rec) catch |err| {
+            log.err("hf-adopt: trust record '{s}' invalid: {}", .{ tp, err });
+            std.process.exit(1);
+        };
+        if (!try carl.trust.verifySignature(trust_rec, allocator)) {
+            log.err("hf-adopt: trust record '{s}' signature invalid", .{tp});
+            std.process.exit(1);
+        }
+        trust_source = tp;
+    } else {
+        const active = carl.trust.loadActive(ctx, allocator) catch |err| {
+            log.err("hf-adopt: cannot load active trust record: {}", .{err});
+            std.process.exit(1);
+        };
+        trust_rec = active.record;
+        trust_source = @tagName(active.source);
+    }
+    defer trust_rec.deinit(allocator);
+
+    var rep = carl.rungate.adoptFromCache(.{
+        .io = io,
+        .allocator = allocator,
+        .now = @intCast(std.Io.Clock.real.now(io).toSeconds()),
+        .envelope_bytes = envelope_bytes,
+        .trust_record = &trust_rec,
+        .store_dir = store_dir,
+        .cache_root = cache_root,
+    }) catch |err| {
+        try stdout.print("hf-adopt: FAIL {s}\n", .{@errorName(err)});
+        try stdout.flush();
+        std.process.exit(1);
+    };
+    defer rep.deinit(allocator);
+
+    const md_hex = hexOut(&rep.manifest_digest);
+    const signer_hex = try keyHex(rep.release.mirror_signer, allocator);
+    defer allocator.free(signer_hex);
+
+    try stdout.print(
+        \\manifest:   repo={s} rev={s} license={s} redistribution={s}
+        \\            signer={s} digest={s}
+        \\trust:      source={s}
+        \\
+    , .{
+        rep.release.repo_id, rep.release.upstream_revision,
+        rep.release.license, @tagName(rep.release.redistribution),
+        signer_hex,          &md_hex,
+        trust_source,
+    });
+    for (rep.entries) |e| {
+        const extra = switch (e.outcome) {
+            .adopted => "",
+            .already => " (object already in store; re-verified)",
+            .missing => " (no cache file; run-gate fetches from mirror)",
+            .corrupt => " (bytes disagree with manifest; NOT admitted)",
+        };
+        try stdout.print(
+            \\  [{s:<7}] {s} ({d} B) sha256={s} {s}{s}
+            \\
+        , .{ @tagName(e.outcome), e.path, e.byte_length, &e.sha256_hex, e.detail_path, extra });
+    }
+    try stdout.print(
+        \\gate: ADOPT adopted={d} already={d} missing={d} corrupt={d} store={s}
+        \\
+    , .{ rep.adopted_count, rep.already_count, rep.missing_count, rep.corrupt_count, store_dir });
+    if (rep.corrupt_count != 0) {
+        // Explicit failure state (spec S3): corrupt cache bytes are reported,
+        // never admitted, never bypassed.
+        try stdout.print("hf-adopt: FAIL HashMismatch corrupt={d}\n", .{rep.corrupt_count});
+        try stdout.flush();
+        std.process.exit(1);
+    }
+    try stdout.print("HF_ADOPT_OK\n", .{});
     // MUST flush before any process.exit (buffered writer).
     try stdout.flush();
 }
