@@ -25,6 +25,8 @@ const log = std.log.scoped(.rungate);
 ///   HashMismatch                          bytes disagree with the manifest (quarantine)
 ///   InsufficientDisk                      not enough free space for missing bytes
 ///   ProfileMismatch                       run profile not bound to this release
+///   MissingRuntime                        named runner runtime absent (no silent proceed)
+///   UnsupportedFormat                     manifest format version not supported
 pub const Error = error{
     BadEnvelope,
     BadSignature,
@@ -36,6 +38,8 @@ pub const Error = error{
     HashMismatch,
     InsufficientDisk,
     ProfileMismatch,
+    MissingRuntime,
+    UnsupportedFormat,
     HttpBadStatus,
     IoFailed,
 };
@@ -309,6 +313,10 @@ pub const Options = struct {
     /// Free bytes on the store's filesystem, when known (spec: insufficient
     /// disk is an explicit failure state). Null = not probed → check skipped.
     disk_free_bytes: ?u64 = null,
+    /// Runtime the runner will be opened from (spec §3 failure state
+    /// "missing runtime"). When set it MUST exist as a regular file, else
+    /// MissingRuntime — the gate never proceeds on a named-but-absent runtime.
+    runner_path: ?[]const u8 = null,
 
     /// Injectable fetch (tests). Null → httpFetch.
     fetch_fn: ?FetchFn = null,
@@ -361,11 +369,20 @@ pub fn resolveTrustedManifest(
 ) RunError!manifest.Release {
     var env = mirror.decodeEnvelope(allocator, envelope_bytes) catch return error.BadEnvelope;
     defer env.deinit(allocator);
+    // Decode BEFORE the signature check: decode validates the manifest's
+    // format version, and "unsupported format" is its own failure state —
+    // a wrong-version manifest must not be misreported as a bad signature.
+    var release = manifest.decode(allocator, env.manifest_bytes) catch |e| {
+        if (e == error.UnsupportedVersion) return error.UnsupportedFormat;
+        return error.BadManifest;
+    };
+    errdefer release.deinit(allocator);
+    manifest.validate(allocator, release) catch |e| {
+        if (e == error.UnsupportedVersion) return error.UnsupportedFormat;
+        return error.BadManifest;
+    };
     const sig_ok = mirror.verifyEnvelope(allocator, env) catch return error.BadSignature;
     if (!sig_ok) return error.BadSignature;
-    var release = manifest.decode(allocator, env.manifest_bytes) catch return error.BadManifest;
-    errdefer release.deinit(allocator);
-    manifest.validate(allocator, release) catch return error.BadManifest;
     if (!signerTrusted(trust_record, release.mirror_signer)) return error.UntrustedSigner;
     return release;
 }
@@ -427,6 +444,14 @@ pub fn run(opts: Options) RunError!Report {
     const a = opts.allocator;
     const io = opts.io;
     const cwd = std.Io.Dir.cwd();
+
+    // 0) Missing-runtime failure state (spec §3): a NAMED runtime must exist
+    //    as a regular file before anything is fetched or admitted — the gate
+    //    never proceeds on a named-but-absent runtime, and there is no bypass.
+    if (opts.runner_path) |rp| {
+        const rst = cwd.statFile(io, rp, .{}) catch return error.MissingRuntime;
+        if (rst.kind != .file) return error.MissingRuntime;
+    }
 
     // 1) Trusted manifest.
     var release = try resolveTrustedManifest(a, opts.envelope_bytes, opts.trust_record.*);
@@ -1065,6 +1090,10 @@ const Fixture = struct {
 };
 
 fn buildFixture(a: Allocator) !Fixture {
+    return buildFixtureVersioned(a, 1);
+}
+
+fn buildFixtureVersioned(a: Allocator, version: u32) !Fixture {
     const mirror_pk = try secp.publicKeyFromSecret(mirror_sk);
     const op_pk = try secp.publicKeyFromSecret(op_sk);
 
@@ -1087,7 +1116,7 @@ fn buildFixture(a: Allocator) !Fixture {
         .digest_source = .mirror_observation,
     };
     const release = manifest.Release{
-        .version = 1,
+        .version = version,
         .repo_id = "test/repo",
         .upstream_revision = "abcdef0123456789abcdef0123456789abcdef01",
         .provider = "carl-test",
@@ -1664,6 +1693,83 @@ test "gate: insufficient disk blocks before fetching" {
         rep.deinit(a);
         return error.TestExpectedError;
     } else |err| try testing.expect(err == error.InsufficientDisk);
+    try testing.expectEqual(@as(usize, 0), stub.calls);
+}
+
+test "gate: named-but-absent runtime -> MissingRuntime before any work" {
+    try secp.init(testing.io);
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f = try buildFixture(a);
+    defer freeFixture(a, &f);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(store);
+
+    var stub = StubCtx{ .files = &.{
+        .{ .suffix = "model.bin", .bytes = f.file_a },
+        .{ .suffix = "notes.txt", .bytes = f.file_b },
+    } };
+    var opts = fixtureOptions(a, testing.io, &f, store, .{ .fetch_fn = stubFetch, .fetch_ctx = &stub });
+    opts.runner_path = try std.fs.path.join(a, &.{ store, "definitely-not-a-runner" });
+    if (run(opts)) |*rep| {
+        rep.deinit(a);
+        return error.TestExpectedError;
+    } else |err| try testing.expect(err == error.MissingRuntime);
+    // Fails closed BEFORE fetching: no source was ever dialed.
+    try testing.expectEqual(@as(usize, 0), stub.calls);
+}
+
+test "gate: present runtime path passes the runtime gate" {
+    try secp.init(testing.io);
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f = try buildFixture(a);
+    defer freeFixture(a, &f);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(store);
+    // A real regular file stands in for the runner runtime.
+    const rf = try tmp.dir.createFile(testing.io, "runner", .{});
+    rf.close(testing.io);
+    const runner_path = try tmp.dir.realPathFileAlloc(testing.io, "runner", testing.allocator);
+    defer testing.allocator.free(runner_path);
+
+    var stub = StubCtx{ .files = &.{
+        .{ .suffix = "model.bin", .bytes = f.file_a },
+        .{ .suffix = "notes.txt", .bytes = f.file_b },
+    } };
+    var opts = fixtureOptions(a, testing.io, &f, store, .{ .fetch_fn = stubFetch, .fetch_ctx = &stub });
+    opts.runner_path = runner_path;
+    var rep = try run(opts);
+    defer rep.deinit(a);
+    try testing.expectEqual(@as(usize, 2), rep.entries.len);
+}
+
+test "gate: unsupported manifest format version -> UnsupportedFormat" {
+    try secp.init(testing.io);
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(store);
+    // Well-formed, well-signed envelope — but the manifest declares version 99.
+    var f = try buildFixtureVersioned(a, 99);
+    defer freeFixture(a, &f);
+    var stub = StubCtx{ .files = &.{
+        .{ .suffix = "model.bin", .bytes = f.file_a },
+    } };
+    const opts = fixtureOptions(a, testing.io, &f, store, .{ .fetch_fn = stubFetch, .fetch_ctx = &stub });
+    if (run(opts)) |*rep| {
+        rep.deinit(a);
+        return error.TestExpectedError;
+    } else |err| try testing.expect(err == error.UnsupportedFormat);
     try testing.expectEqual(@as(usize, 0), stub.calls);
 }
 

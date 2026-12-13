@@ -3428,7 +3428,7 @@ fn cmdRunGate(
     stdout: anytype,
     args: []const [:0]const u8,
 ) !void {
-    const usage = "usage: carl run-gate --manifest <envelope.btr> --record <record.btr> --proof <proof.btr> --head-height N --store <dir> [--source <base-url>]... [--block-at-record HEX] [--trust-record <record.btr>] [--profile <profile.btr>] [--hf-store <dir>] [--fast-adopt] [--free-bytes N]";
+    const usage = "usage: carl run-gate --manifest <envelope.btr> --record <record.btr> --proof <proof.btr> --head-height N --store <dir> [--source <base-url>]... [--block-at-record HEX] [--trust-record <record.btr>] [--profile <profile.btr>] [--hf-store <dir>] [--fast-adopt] [--free-bytes N] [--runner <path>]";
     const manifest_path = parseFlag(args, "--manifest") orelse {
         log.err("{s}", .{usage});
         std.process.exit(1);
@@ -3558,6 +3558,9 @@ fn cmdRunGate(
             std.process.exit(1);
         };
     }
+    // Spec §3 failure state "missing runtime": when the operator names the
+    // runtime the runner opens from, the gate fails closed if it is absent.
+    if (parseFlag(args, "--runner")) |rp| opts.runner_path = rp;
 
     var rep = carl.rungate.run(opts) catch |err| {
         // Explicit failure states (spec S3): structured, never a bypass.
