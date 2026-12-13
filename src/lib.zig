@@ -26,6 +26,7 @@ pub const i2p_seed = @import("i2p_seed.zig");
 pub const relay = @import("relay.zig");
 pub const nostr_config = @import("nostr_config.zig");
 pub const bootstrap = @import("bootstrap.zig");
+pub const trust = @import("trust.zig");
 pub const api = @import("api.zig");
 pub const ws_server = @import("ws_server.zig");
 pub const http = @import("http.zig");
@@ -82,6 +83,7 @@ test {
     _ = onion;
     _ = manifest;
     _ = bootstrap;
+    _ = trust;
     _ = json;
     _ = hf_catalog;
     _ = anchor;

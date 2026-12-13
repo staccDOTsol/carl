@@ -219,6 +219,16 @@ pub fn main(init: std.process.Init) !void {
         try cmdAnchorRecord(init.io, allocator, stdout, args[2..]);
     } else if (std.mem.eql(u8, command, "anchor-check")) {
         try cmdAnchorCheck(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "trust-show")) {
+        try cmdTrustShow(nostr_ctx, allocator, stdout);
+    } else if (std.mem.eql(u8, command, "trust-import")) {
+        if (args.len < 3) {
+            log.err("usage: carl trust-import <record.btr>", .{});
+            std.process.exit(1);
+        }
+        try cmdTrustImport(nostr_ctx, allocator, stdout, args[2]);
+    } else if (std.mem.eql(u8, command, "trust-gen")) {
+        try cmdTrustGen(init.io, nostr_ctx, allocator, stdout, args[2..]);
     } else {
         log.err("unknown command: {s}", .{command});
         std.process.exit(1);
@@ -297,6 +307,17 @@ fn printUsage(io: std.Io) void {
         \\           sign a new bootstrap record (operator tool: rotations and
         \\           user-supplied bootstraps). Generates missing keys and writes
         \\           their secrets to the --*-out files (0600); keep them safe.
+        \\  trust-show                                           show the active operator trust record
+        \\             (epoch, pinned keys, revoked keys, expiry, source: bundled|imported)
+        \\  trust-import <record.btr>                            import a signed trust-keys rotation
+        \\             (gated: signer pinned by the active record, epoch AND published_at
+        \\             strictly newer, no revoked key re-pinned, not expired)
+        \\  trust-gen [--sk <hex|file> | --sk-out <file>]
+        \\           [--add-key <hex>]... [--revoke-key <hex>]...
+        \\           [--epoch <n>] [--expires-in-days <n>] [--out <record.btr>]
+        \\             mint a trust-keys rotation: carries the active pinned set and
+        \\             the cumulative revoked set forward; the signer is pinned
+        \\             automatically. Revocation is permanent (monotone set).
         \\  mirror init <manifest.btr> --store <dir> [--descriptor <path>]...
         \\         [--discovery <path>]... --sk <file|64hex>
         \\           initialize a signed mirror store from a release manifest
@@ -2464,6 +2485,276 @@ fn cmdBootstrapGen(
         try stdout.print("  ws://{s}\n", .{r});
     }
     try stdout.print("\nimport elsewhere with: carl bootstrap-import {s}\n", .{out_path});
+}
+
+// -------------------------------------------------------------------------
+// `carl trust-show` / `trust-import` / `trust-gen` — operator trust registry
+// (spec §3): pinned operator keys gating every canonical record signer,
+// signed rotation with rollback protection, and permanent revocation.
+// -------------------------------------------------------------------------
+
+fn trustKeyLess(_: void, a: carl.trust.TrustKey, b: carl.trust.TrustKey) bool {
+    return std.mem.order(u8, &a.key, &b.key) == .lt;
+}
+
+fn trustPkLess(_: void, a: carl.secp.PublicKey, b: carl.secp.PublicKey) bool {
+    return std.mem.order(u8, &a, &b) == .lt;
+}
+
+fn mustParseHexPk(h: []const u8, what: []const u8) carl.secp.PublicKey {
+    if (h.len != 64) {
+        log.err("trust-gen: {s} must be 64 hex chars", .{what});
+        std.process.exit(1);
+    }
+    var pk: carl.secp.PublicKey = undefined;
+    carl.secp.fromHex(h, &pk) catch {
+        log.err("trust-gen: {s} '{s}' is not valid hex", .{ what, h });
+        std.process.exit(1);
+    };
+    return pk;
+}
+
+fn pkInList(list: []const carl.secp.PublicKey, pk: carl.secp.PublicKey) bool {
+    for (list) |x| {
+        if (std.mem.eql(u8, &x, &pk)) return true;
+    }
+    return false;
+}
+
+fn cmdTrustShow(
+    ctx: carl.nostr_config.Context,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+) !void {
+    const active = carl.trust.loadActive(ctx, allocator) catch |err| {
+        log.err("cannot load trust record: {} (embedded root broken — rebuild carl)", .{err});
+        std.process.exit(1);
+    };
+    defer active.record.deinit(allocator);
+    const r = active.record;
+
+    const now: i64 = @intCast(std.Io.Clock.real.now(ctx.io).toSeconds());
+    const signer_hex = try keyHex(r.signer, allocator);
+    defer allocator.free(signer_hex);
+
+    try stdout.print("source:       {s}\n", .{@tagName(active.source)});
+    try stdout.print("version:      {d}\n", .{r.version});
+    try stdout.print("key_epoch:    {d}\n", .{r.key_epoch});
+    try stdout.print("published_at: {d}\n", .{r.published_at});
+    try stdout.print("expires_at:   {d} ({s})\n", .{ r.expires_at, if (r.expires_at > now) "valid" else "EXPIRED" });
+    try stdout.print("signer:       {s}\n", .{signer_hex});
+    for (r.trust_keys) |tk| {
+        const tk_hex = try keyHex(tk.key, allocator);
+        defer allocator.free(tk_hex);
+        try stdout.print("trust_key:    {s} (added_at {d})\n", .{ tk_hex, tk.added_at });
+    }
+    for (r.revoked) |rk| {
+        const rk_hex = try keyHex(rk, allocator);
+        defer allocator.free(rk_hex);
+        try stdout.print("revoked:      {s}\n", .{rk_hex});
+    }
+    const sig_ok = try carl.trust.verifySignature(r, allocator);
+    try stdout.print("signature:    {s}\n", .{if (sig_ok) "valid" else "INVALID"});
+}
+
+fn cmdTrustImport(
+    ctx: carl.nostr_config.Context,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    path: []const u8,
+) !void {
+    const now: i64 = @intCast(std.Io.Clock.real.now(ctx.io).toSeconds());
+    const imported = carl.trust.importFile(ctx, allocator, path, now) catch |err| {
+        const msg = switch (err) {
+            error.UnknownSigner => "signer is not pinned by the active trust record — refusing import",
+            error.RevokedKey => "a revoked key would be re-pinned, or the signer itself was revoked — revocation is permanent",
+            error.Expired => "record has expired (expires_at <= now)",
+            error.Regression => "record is not newer than the active one on BOTH key_epoch and published_at (rollback protection) — refusing import",
+            error.BadSignature => "signature does not verify",
+            error.TooFewTrustKeys => "record pins no trust keys",
+            error.ZeroTrustKey, error.ZeroSigner, error.ZeroSignature => "record contains a zero key/signature",
+            error.UnsupportedVersion => "unsupported trust-keys version",
+            error.InvalidTimeRange => "record's expires_at is not after published_at",
+            error.BadDomainTag, error.BadStructure, error.BadKeyOrder, error.BadField => "record is not a valid carl trust-keys record",
+            error.OutOfMemory => "out of memory",
+            else => "import failed",
+        };
+        log.err("trust import rejected ({s}): {s}", .{ @errorName(err), msg });
+        std.process.exit(1);
+    };
+    defer imported.deinit(allocator);
+
+    try stdout.print("imported trust record from '{s}'\n", .{path});
+    try stdout.print("key_epoch:    {d}\n", .{imported.key_epoch});
+    try stdout.print("published_at: {d}\n", .{imported.published_at});
+    try stdout.print("expires_at:   {d}\n", .{imported.expires_at});
+    const imported_signer = try keyHex(imported.signer, allocator);
+    defer allocator.free(imported_signer);
+    try stdout.print("signer:       {s}\n", .{imported_signer});
+    for (imported.trust_keys) |tk| {
+        const tk_hex = try keyHex(tk.key, allocator);
+        defer allocator.free(tk_hex);
+        try stdout.print("trust_key:    {s} (added_at {d})\n", .{ tk_hex, tk.added_at });
+    }
+    for (imported.revoked) |rk| {
+        const rk_hex = try keyHex(rk, allocator);
+        defer allocator.free(rk_hex);
+        try stdout.print("revoked:      {s}\n", .{rk_hex});
+    }
+    try stdout.print("new trust set is active immediately (no app update needed)\n", .{});
+}
+
+fn cmdTrustGen(
+    io: std.Io,
+    ctx: carl.nostr_config.Context,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    // ---- signer key (hex or key file; or generate + write 0600) ----
+    var sk: carl.secp.SecretKey = undefined;
+    if (parseFlag(extra_args, "--sk")) |s| {
+        sk = try parseMirrorSk(io, allocator, s);
+    } else if (parseFlag(extra_args, "--sk-out")) |sk_out| {
+        sk = carl.secp.generateSecretKey() catch {
+            log.err("trust-gen: key generation failed", .{});
+            std.process.exit(1);
+        };
+        try writeSecretHexFile(io, sk_out, sk);
+        log.info("trust-gen: generated signer key; secret written to {s} (0600) — it signs future rotations, keep it safe", .{sk_out});
+    } else {
+        log.err("trust-gen: need --sk <64-hex|file> or --sk-out <file>", .{});
+        std.process.exit(1);
+    }
+    const signer = carl.secp.publicKeyFromSecret(sk) catch {
+        log.err("trust-gen: invalid signer secret key", .{});
+        std.process.exit(1);
+    };
+
+    // ---- active record = carryover floor (lenient: a broken/absent root
+    // just means minting at epoch 1 with no carryover) ----
+    var epoch: u64 = 1;
+    var carry_keys: std.ArrayList(carl.trust.TrustKey) = .empty;
+    var carry_revoked: std.ArrayList(carl.secp.PublicKey) = .empty;
+    if (carl.trust.loadActive(ctx, allocator)) |active| {
+        epoch = active.record.key_epoch + 1;
+        try carry_keys.appendSlice(allocator, active.record.trust_keys);
+        try carry_revoked.appendSlice(allocator, active.record.revoked);
+        active.record.deinit(allocator);
+    } else |err| {
+        log.warn("trust-gen: no usable active record ({s}); minting at epoch 1 with no carryover", .{@errorName(err)});
+    }
+
+    // ---- flags ----
+    const add_args = try parseFlagAll(extra_args, "--add-key", allocator);
+    defer allocator.free(add_args);
+    const rev_args = try parseFlagAll(extra_args, "--revoke-key", allocator);
+    defer allocator.free(rev_args);
+
+    // Revoked set = carryover ∪ explicit, deduped + sorted (wire canonicality).
+    var rev_list: std.ArrayList(carl.secp.PublicKey) = .empty;
+    errdefer rev_list.deinit(allocator);
+    try rev_list.appendSlice(allocator, carry_revoked.items);
+    for (rev_args) |h| {
+        const pk = mustParseHexPk(h, "--revoke-key");
+        if (!pkInList(rev_list.items, pk)) try rev_list.append(allocator, pk);
+    }
+    std.sort.pdq(carl.secp.PublicKey, rev_list.items, {}, trustPkLess);
+
+    // The signing key cannot revoke itself — its own record would be
+    // rejected at import (signer ∈ previously_revoked). Fail fast instead.
+    if (pkInList(rev_list.items, signer)) {
+        log.err("trust-gen: the signing key cannot be revoked by its own record", .{});
+        std.process.exit(1);
+    }
+    // A key both added and revoked in the same record is a contradiction.
+    for (add_args) |h| {
+        const pk = mustParseHexPk(h, "--add-key");
+        if (pkInList(rev_list.items, pk)) {
+            log.err("trust-gen: --add-key {s} is also revoked in the same record", .{h});
+            std.process.exit(1);
+        }
+    }
+
+    // Pinned set = carryover (minus revoked) ∪ signer ∪ adds; sorted, deduped.
+    const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+    var pin_list: std.ArrayList(carl.trust.TrustKey) = .empty;
+    errdefer pin_list.deinit(allocator);
+    for (carry_keys.items) |tk| {
+        if (!pkInList(rev_list.items, tk.key)) try pin_list.append(allocator, tk);
+    }
+    // Signer auto-pinned: it signs the record, and trustedSignersOf would
+    // include it anyway — pinning keeps the displayed set honest.
+    var have_signer = false;
+    for (pin_list.items) |tk| {
+        if (std.mem.eql(u8, &tk.key, &signer)) have_signer = true;
+    }
+    if (!have_signer) try pin_list.append(allocator, .{ .key = signer, .added_at = now });
+    for (add_args) |h| {
+        const pk = mustParseHexPk(h, "--add-key");
+        var dup = false;
+        for (pin_list.items) |tk| {
+            if (std.mem.eql(u8, &tk.key, &pk)) dup = true;
+        }
+        if (!dup) try pin_list.append(allocator, .{ .key = pk, .added_at = now });
+    }
+    std.sort.pdq(carl.trust.TrustKey, pin_list.items, {}, trustKeyLess);
+
+    // ---- epoch / expiry / output ----
+    if (parseFlag(extra_args, "--epoch")) |e| {
+        epoch = std.fmt.parseUnsigned(u64, e, 10) catch {
+            log.err("trust-gen: --epoch must be a number", .{});
+            std.process.exit(1);
+        };
+    }
+    const days = std.fmt.parseUnsigned(u32, parseFlag(extra_args, "--expires-in-days") orelse "365", 10) catch {
+        log.err("trust-gen: --expires-in-days must be a number", .{});
+        std.process.exit(1);
+    };
+    if (days < 1) {
+        log.err("trust-gen: --expires-in-days must be >= 1", .{});
+        std.process.exit(1);
+    }
+    const out_path = parseFlag(extra_args, "--out") orelse "trust.btr";
+
+    var r: carl.trust.TrustRecord = .{
+        .version = carl.trust.TRUST_VERSION,
+        .key_epoch = epoch,
+        .published_at = now,
+        .expires_at = now + @as(i64, @intCast(days)) * 86_400,
+        .trust_keys = try pin_list.toOwnedSlice(allocator),
+        .revoked = try rev_list.toOwnedSlice(allocator),
+        .signer = signer,
+        .signature = [_]u8{0} ** 64,
+    };
+    defer r.deinit(allocator);
+    r.signature = try carl.trust.sign(r, allocator, sk);
+    try carl.trust.validate(r);
+    const wire = try carl.trust.encode(r, allocator);
+    defer allocator.free(wire);
+
+    var file = try std.Io.Dir.cwd().createFile(io, out_path, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, wire);
+
+    const signer_hex = try keyHex(signer, allocator);
+    defer allocator.free(signer_hex);
+    try stdout.print("wrote trust record to {s} ({d} bytes)\n", .{ out_path, wire.len });
+    try stdout.print("key_epoch:    {d}\n", .{r.key_epoch});
+    try stdout.print("published_at: {d}\n", .{r.published_at});
+    try stdout.print("expires_at:   {d}\n", .{r.expires_at});
+    try stdout.print("signer:       {s}\n", .{signer_hex});
+    for (r.trust_keys) |tk| {
+        const tk_hex = try keyHex(tk.key, allocator);
+        defer allocator.free(tk_hex);
+        try stdout.print("trust_key:    {s} (added_at {d})\n", .{ tk_hex, tk.added_at });
+    }
+    for (r.revoked) |rk| {
+        const rk_hex = try keyHex(rk, allocator);
+        defer allocator.free(rk_hex);
+        try stdout.print("revoked:      {s}\n", .{rk_hex});
+    }
+    try stdout.print("\nimport with: carl trust-import {s}\n", .{out_path});
 }
 
 fn parseFlag(extra_args: []const [:0]const u8, flag: []const u8) ?[]const u8 {
