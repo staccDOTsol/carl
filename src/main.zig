@@ -233,6 +233,12 @@ pub fn main(init: std.process.Init) !void {
         try cmdTrustGen(init.io, nostr_ctx, allocator, stdout, args[2..]);
     } else if (std.mem.eql(u8, command, "run-gate")) {
         try cmdRunGate(init.io, nostr_ctx, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "offer-sign")) {
+        try cmdOfferSign(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "offer-show")) {
+        try cmdOfferShow(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "offer-liveness")) {
+        try cmdOfferLiveness(init.io, allocator, stdout, args[2..]);
     } else {
         log.err("unknown command: {s}", .{command});
         std.process.exit(1);
@@ -416,6 +422,27 @@ fn printUsage(io: std.Io) void {
         \\           objects are quarantined, never run. Exit 0 on
         \\           admission; 3 = manifest not anchor-admissible;
         \\           1 = any other explicit gate failure.
+        \\  offer-sign --endpoint <v3.onion[:port]> --run-profile-id HEX64
+        \\           --model-digest HEX64 [--tool NAME]... [--context-limit N]
+        \\           [--price N] [--currency CODE] [--payout ADDR]
+        \\           [--verification-profile TOKEN] [--expires-in-days N | --expires-at EPOCH]
+        \\           [--concurrency N] (--sk HEX64 | --sk-file PATH) [--out offer.btr]
+        \\           the worker offer (spec S5 "Advertise"): a SHORT-LIVED,
+        \\           BIP-340 SELF-SIGNED record: the signing key IS the
+        \\           worker identity. Onion endpoint only (clearnet rejected);
+        \\           strict field validation; writes the wire .btr and prints
+        \\           offer_id + worker_key.
+        \\  offer-show <offer.btr>
+        \\           decode + VERIFY the self-signature, print every field,
+        \\           offer_id, and expiry status. Exit 0 valid+live; 1 bad
+        \\           signature/decode; 3 expired.
+        \\  offer-liveness <offer.btr> --proxy socks5h://127.0.0.1:9050
+        \\           [--state <path>] [--min-interval <secs>]
+        \\           probe http://<endpoint>/health over onion through the
+        \\           SOCKS proxy, rate-limited (cached verdict reused within
+        \\           min-interval, default 300s; verdicts bound to the worker
+        \\           key). Tor/SOCKS down = check cannot run = exit 1 failing
+        \\           closed (distinct from worker-down). Exit 0 alive; 3 dead.
         \\  daemon [--port p] [--bt-port p] [--route direct|proxy|tor|i2p] [--socks url]
         \\         [--i2p-sam host:port] [--download-dir d] [--token tok] [--parent-pid pid]
         \\         [--tor-control host:port] [--tor-cookie path] [--tor-onion-port p]
@@ -3736,6 +3763,325 @@ fn hexToArr(out: *[32]u8, s: []const u8) bool {
     carl.secp.fromHex(s, out) catch return false;
     return true;
 }
+
+// -------------------------------------------------------------------------
+// `carl offer-sign` / `offer-show` / `offer-liveness` — worker offer records
+// (spec §5 "Advertise"): self-signed short-lived offers, their inspection,
+// and rate-limited onion liveness probes.
+// -------------------------------------------------------------------------
+
+fn cmdOfferSign(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    const usage =
+        \\usage: carl offer-sign --endpoint <v3.onion[:port]> --run-profile-id HEX64
+        \\           --model-digest HEX64 [--tool NAME]... [--context-limit N]
+        \\           [--price N] [--currency CODE] [--payout ADDR]
+        \\           [--verification-profile TOKEN] [--expires-in-days N | --expires-at EPOCH]
+        \\           [--concurrency N] (--sk HEX64 | --sk-file PATH) [--out offer.btr]
+        \\
+    ;
+    // Endpoint: must be a valid v3 onion endpoint (clearnet endpoints rejected).
+    const endpoint = parseFlag(extra_args, "--endpoint") orelse {
+        log.err("offer-sign: --endpoint required\n{s}", .{usage});
+        std.process.exit(1);
+    };
+    if (!carl.onion.isValidV3Endpoint(endpoint)) {
+        log.err("offer-sign: '{s}' is not a valid v3 onion endpoint", .{endpoint});
+        std.process.exit(1);
+    }
+    // Digests.
+    var run_profile_id: [32]u8 = undefined;
+    if (!hexToArr(&run_profile_id, parseFlag(extra_args, "--run-profile-id") orelse {
+        log.err("offer-sign: --run-profile-id required (64 hex chars)\n{s}", .{usage});
+        std.process.exit(1);
+    })) {
+        log.err("offer-sign: --run-profile-id must be 64 lowercase hex chars", .{});
+        std.process.exit(1);
+    }
+    var model_digest: [32]u8 = undefined;
+    if (!hexToArr(&model_digest, parseFlag(extra_args, "--model-digest") orelse {
+        log.err("offer-sign: --model-digest required (64 hex chars)\n{s}", .{usage});
+        std.process.exit(1);
+    })) {
+        log.err("offer-sign: --model-digest must be 64 lowercase hex chars", .{});
+        std.process.exit(1);
+    }
+    // Tools: repeatable; sorted + deduped here so the record is canonical.
+    const tool_args = try parseFlagAll(extra_args, "--tool", allocator);
+    defer allocator.free(tool_args);
+    var tools: std.ArrayList([]const u8) = .empty;
+    defer tools.deinit(allocator);
+    for (tool_args) |t| {
+        var dup = false;
+        for (tools.items) |e| {
+            if (std.mem.eql(u8, e, t)) dup = true;
+        }
+        if (!dup) try tools.append(allocator, try allocator.dupe(u8, t));
+    }
+    std.mem.sort([]const u8, tools.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+    const context_limit = std.fmt.parseUnsigned(
+        u64,
+        parseFlag(extra_args, "--context-limit") orelse "8192",
+        10,
+    ) catch {
+        log.err("offer-sign: --context-limit must be a number", .{});
+        std.process.exit(1);
+    };
+    const price = std.fmt.parseUnsigned(u64, parseFlag(extra_args, "--price") orelse "0", 10) catch {
+        log.err("offer-sign: --price must be a number", .{});
+        std.process.exit(1);
+    };
+    const currency = parseFlag(extra_args, "--currency") orelse "free";
+    // Free workers have no payout rail ("none" sentinel — the field must stay
+    // non-empty/printable per the record grammar); paid offers must name one.
+    const payout = parseFlag(extra_args, "--payout") orelse blk: {
+        if (price > 0) {
+            log.err("offer-sign: paid offers (price > 0) require --payout <address>", .{});
+            std.process.exit(1);
+        }
+        break :blk "none";
+    };
+    const verification_profile = parseFlag(extra_args, "--verification-profile") orelse "none";
+    const concurrency = std.fmt.parseUnsigned(u64, parseFlag(extra_args, "--concurrency") orelse "0", 10) catch {
+        log.err("offer-sign: --concurrency must be a number", .{});
+        std.process.exit(1);
+    };
+    // Expiry: --expires-at epoch or --expires-in-days (default 1 day — offers
+    // are short-lived by design).
+    const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+    const expires_at: i64 = blk: {
+        if (parseFlag(extra_args, "--expires-at")) |s| {
+            break :blk std.fmt.parseInt(i64, s, 10) catch {
+                log.err("offer-sign: --expires-at must be an integer epoch", .{});
+                std.process.exit(1);
+            };
+        }
+        const days = std.fmt.parseUnsigned(u32, parseFlag(extra_args, "--expires-in-days") orelse "1", 10) catch {
+            log.err("offer-sign: --expires-in-days must be a number", .{});
+            std.process.exit(1);
+        };
+        break :blk now + @as(i64, @intCast(days)) * 86_400;
+    };
+    // Signing key = worker identity (self-signed offer).
+    var sk: carl.secp.SecretKey = undefined;
+    if (parseFlag(extra_args, "--sk")) |sk_hex| {
+        if (sk_hex.len != 64 or !hexToArr(&sk, sk_hex)) {
+            log.err("offer-sign: --sk must be 64 lowercase hex chars", .{});
+            std.process.exit(1);
+        }
+    } else if (parseFlag(extra_args, "--sk-file")) |sk_path| {
+        sk = parseMirrorSk(io, allocator, sk_path) catch {
+            log.err("offer-sign: cannot read --sk-file '{s}'", .{sk_path});
+            std.process.exit(1);
+        };
+    } else {
+        log.err("offer-sign: need --sk <64hex> or --sk-file <path>\n{s}", .{usage});
+        std.process.exit(1);
+    }
+    const worker_key = carl.secp.publicKeyFromSecret(sk) catch {
+        log.err("offer-sign: invalid worker secret key", .{});
+        std.process.exit(1);
+    };
+
+    var offer = carl.offer.WorkerOffer{
+        .version = carl.offer.OFFER_VERSION,
+        .worker_key = worker_key,
+        .endpoint = try allocator.dupe(u8, endpoint),
+        .run_profile_id = run_profile_id,
+        .model_digest = model_digest,
+        .tools = try tools.toOwnedSlice(allocator),
+        .context_limit = context_limit,
+        .price = price,
+        .currency = try allocator.dupe(u8, currency),
+        .payout_address = try allocator.dupe(u8, payout),
+        .verification_profile = try allocator.dupe(u8, verification_profile),
+        .expires_at = expires_at,
+        .concurrency = concurrency,
+        .signature = [_]u8{0} ** 64,
+    };
+    defer offer.deinit(allocator);
+
+    try carl.offer.validateOffer(offer); // structured field errors, fail closed
+    offer.signature = try carl.offer.signOffer(offer, allocator, sk);
+
+    const wire = try carl.offer.encodeOffer(allocator, offer);
+    defer allocator.free(wire);
+    const out_path = parseFlag(extra_args, "--out") orelse "offer.btr";
+    var file = try std.Io.Dir.cwd().createFile(io, out_path, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, wire);
+
+    const id = try carl.offer.offerId(offer, allocator);
+    var id_hex: [64]u8 = undefined;
+    carl.secp.toHex(&id, &id_hex);
+    const wk_hex = try keyHex(worker_key, allocator);
+    defer allocator.free(wk_hex);
+    try stdout.print("wrote worker offer to {s} ({d} bytes)\n", .{ out_path, wire.len });
+    try stdout.print("offer_id:     {s}\n", .{&id_hex});
+    try stdout.print("worker_key:   {s}\n", .{wk_hex});
+    try stdout.print("endpoint:     {s}\n", .{offer.endpoint});
+    try stdout.print("expires_at:   {d}\n", .{expires_at});
+    try stdout.flush();
+}
+
+fn cmdOfferShow(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    if (extra_args.len < 1) {
+        log.err("usage: carl offer-show <offer.btr>", .{});
+        std.process.exit(1);
+    }
+    const path = extra_args[0];
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 20)) catch |err| {
+        log.err("offer-show: cannot read '{s}': {}", .{ path, err });
+        std.process.exit(1);
+    };
+    defer allocator.free(data);
+    var offer = carl.offer.decodeOffer(allocator, data) catch |err| {
+        log.err("offer-show: '{s}' is not a valid worker offer: {}", .{ path, err });
+        std.process.exit(1);
+    };
+    defer offer.deinit(allocator);
+
+    const sig_ok = try carl.offer.verifyOfferSignature(offer, allocator);
+    const id = try carl.offer.offerId(offer, allocator);
+    var id_hex: [64]u8 = undefined;
+    carl.secp.toHex(&id, &id_hex);
+    const wk_hex = try keyHex(offer.worker_key, allocator);
+    defer allocator.free(wk_hex);
+    try stdout.print("offer_id:     {s}\n", .{&id_hex});
+    try stdout.print("worker_key:   {s}\n", .{wk_hex});
+    try stdout.print("endpoint:     {s}\n", .{offer.endpoint});
+    var rp_hex: [64]u8 = undefined;
+    carl.secp.toHex(&offer.run_profile_id, &rp_hex);
+    var md_hex: [64]u8 = undefined;
+    carl.secp.toHex(&offer.model_digest, &md_hex);
+    try stdout.print("run_profile:  {s}\n", .{&rp_hex});
+    try stdout.print("model:        {s}\n", .{&md_hex});
+    try stdout.print("tools:        {s}\n", .{if (offer.tools.len == 0) "(none)" else ""});
+    for (offer.tools) |t| try stdout.print("  - {s}\n", .{t});
+    try stdout.print("context:      {d}\n", .{offer.context_limit});
+    try stdout.print("price:        {d} {s}\n", .{ offer.price, offer.currency });
+    try stdout.print("payout:       {s}\n", .{offer.payout_address});
+    try stdout.print("verification: {s}\n", .{offer.verification_profile});
+    try stdout.print("expires_at:   {d}\n", .{offer.expires_at});
+    try stdout.print("concurrency:  {d}\n", .{offer.concurrency});
+    try stdout.print("signature:    {s}\n", .{if (sig_ok) "valid (self-signed by worker_key)" else "INVALID"});
+    const now_s: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+    const expired = carl.offer.isExpired(offer, now_s);
+    try stdout.print("expired:      {s}\n", .{if (expired) "yes (offer is stale — not admissible)" else "no"});
+    try stdout.flush();
+    if (!sig_ok) std.process.exit(1);
+    if (expired) std.process.exit(3);
+}
+
+fn cmdOfferLiveness(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    if (extra_args.len < 1) {
+        log.err("usage: carl offer-liveness <offer.btr> --proxy socks5h://127.0.0.1:9050 [--state <path>] [--min-interval <secs>]", .{});
+        std.process.exit(1);
+    }
+    const path = extra_args[0];
+    const px = parseProxy(extra_args) orelse {
+        log.err("offer-liveness: --proxy socks5h://... is required (liveness is checked over onion)", .{});
+        std.process.exit(1);
+    };
+    // Tor-down gate: a dead SOCKS route means the CHECK cannot run (verdict
+    // would be a lie), distinct from "worker down" (check ran, dead).
+    const st = carl.proxy.classifySocks5(io, allocator, px, 5).state;
+    if (st == .not_running or st == .timeout) {
+        log.err(
+            "offer-liveness: tor/SOCKS proxy {s}:{d} unreachable ({s}): cannot check liveness — failing closed (no clearnet fallback)",
+            .{ px.host, px.port, @tagName(st) },
+        );
+        std.process.exit(1);
+    }
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 20)) catch |err| {
+        log.err("offer-liveness: cannot read '{s}': {}", .{ path, err });
+        std.process.exit(1);
+    };
+    defer allocator.free(data);
+    var offer = carl.offer.decodeOffer(allocator, data) catch |err| {
+        log.err("offer-liveness: '{s}' is not a valid worker offer: {}", .{ path, err });
+        std.process.exit(1);
+    };
+    defer offer.deinit(allocator);
+    if (!try carl.offer.verifyOfferSignature(offer, allocator)) {
+        log.err("offer-liveness: offer signature invalid — probing an unauthenticated endpoint", .{});
+        std.process.exit(1);
+    }
+    const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+    const min_interval = std.fmt.parseInt(i64, parseFlag(extra_args, "--min-interval") orelse "300", 10) catch {
+        log.err("offer-liveness: --min-interval must be an integer", .{});
+        std.process.exit(1);
+    };
+    // Rate-limited: a cached verdict within the interval is reported, not
+    // re-probed (spec §5: "verify liveness over onion, subject to rate limits").
+    const state_path = parseFlag(extra_args, "--state") orelse "offer-liveness.state";
+    var cached: ?carl.offer.LivenessState = null;
+    if (std.Io.Dir.cwd().access(io, state_path, .{})) {
+        const sdata = std.Io.Dir.cwd().readFileAlloc(io, state_path, allocator, .limited(4096)) catch null;
+        if (sdata) |sd| {
+            defer allocator.free(sd);
+            if (carl.offer.decodeLivenessState(allocator, sd)) |cs| {
+                cached = cs;
+            } else |_| {}
+        }
+    } else |_| {}
+    if (cached) |cs| {
+        // A cached verdict only applies to the SAME worker identity.
+        if (std.mem.eql(u8, &cs.worker_key, &offer.worker_key) and !carl.offer.probeAllowed(cs.last_probe, now, min_interval)) {
+            try stdout.print("liveness:    {s} (cached, probe {d}s ago — rate-limited)\n", .{ cs.result.token(), now - cs.last_probe });
+            try stdout.print("detail:       {s}\n", .{cs.detail});
+            try stdout.flush();
+            const dead = cs.result == .dead;
+            cs.deinit(allocator);
+            if (dead) std.process.exit(3);
+            return;
+        }
+        cs.deinit(allocator);
+    }
+    const probe = carl.offer.probeHealth(io, allocator, px, offer.endpoint) catch |err| {
+        log.err("offer-liveness: probe failed: {}", .{err});
+        std.process.exit(1);
+    };
+    // Persist the verdict bound to this worker key.
+    const verdict = carl.offer.LivenessState{
+        .worker_key = offer.worker_key,
+        .last_probe = now,
+        .result = if (probe.alive) .alive else .dead,
+        .detail = probe.detail,
+    };
+    defer verdict.deinit(allocator);
+    if (carl.offer.encodeLivenessState(allocator, verdict)) |wire| {
+        defer allocator.free(wire);
+        if (std.Io.Dir.cwd().createFile(io, state_path, .{ .truncate = true })) |f| {
+            defer f.close(io);
+            f.writeStreamingAll(io, wire) catch {};
+        } else |_| {}
+    } else |_| {}
+    try stdout.print("liveness:    {s} (rtt {d}ms)\n", .{ if (probe.alive) "alive" else "dead", probe.rtt_ms });
+    try stdout.print("detail:       {s}\n", .{probe.detail});
+    try stdout.flush();
+    if (!probe.alive) std.process.exit(3);
+}
+
+fn hexToArrUnused() void {}
 
 fn parseUnsignedFlag(extra_args: []const [:0]const u8, flag: []const u8, default: u32) u32 {
     const s = parseFlag(extra_args, flag) orelse return default;
