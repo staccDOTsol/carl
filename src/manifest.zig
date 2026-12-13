@@ -193,8 +193,8 @@ pub fn canonicalBytes(allocator: Allocator, release: Release) ![]u8 {
         entry_dict[0] = .{ .key = "byte_length", .value = .{ .integer = @intCast(e.byte_length) } };
         entry_dict[1] = .{ .key = "digest_source", .value = .{ .integer = @intFromEnum(e.digest_source) } };
         entry_dict[2] = .{ .key = "path", .value = .{ .string = e.path } };
-        entry_dict[3] = .{ .key = "sha256", .value = .{ .string = &e.sha256 } };
-        entry_dict[4] = .{ .key = "torrent_descriptor_hash", .value = .{ .string = &e.torrent_descriptor_hash } };
+        entry_dict[3] = .{ .key = "sha256", .value = .{ .string = &release.entries[i].sha256 } };
+        entry_dict[4] = .{ .key = "torrent_descriptor_hash", .value = .{ .string = &release.entries[i].torrent_descriptor_hash } };
         entry_vals[i] = .{ .dict = entry_dict };
     }
 
@@ -799,6 +799,44 @@ test "manifest: isZero" {
     const nonzero: [32]u8 = [_]u8{1} ++ [_]u8{0} ** 31;
     try std.testing.expect(isZero(zero));
     try std.testing.expect(!isZero(nonzero));
+}
+
+test "manifest: multi-entry canonical round-trip keeps per-entry digests" {
+    // Regression: canonicalBytes used to take &e.sha256 from the loop-local
+    // Entry copy, so every entry's digest slice dangled to the same stack
+    // slot and encode emitted the LAST entry's sha256 for all entries.
+    const allocator = std.testing.allocator;
+    const e = [_]Entry{
+        .{ .path = "a", .byte_length = 10, .sha256 = [_]u8{0x11} ** 32, .torrent_descriptor_hash = [_]u8{0x22} ** 32, .digest_source = .mirror_observation },
+        .{ .path = "b", .byte_length = 20, .sha256 = [_]u8{0x33} ** 32, .torrent_descriptor_hash = [_]u8{0x44} ** 32, .digest_source = .pinned_upstream },
+    };
+    const r = Release{
+        .version = MANIFEST_VERSION,
+        .provider = "p",
+        .repo_id = "r",
+        .upstream_revision = "0123456789abcdef0123456789abcdef01234567",
+        .published_at = 0,
+        .mirror_signer = [_]u8{0} ** 32,
+        .license = "MIT",
+        .redistribution = .allowed,
+        .entries = &e,
+    };
+    const cb = try canonicalBytes(allocator, r);
+    defer allocator.free(cb);
+    var decoded = try decode(allocator, cb);
+    defer decoded.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), decoded.entries.len);
+    try std.testing.expectEqualSlices(u8, &e[0].sha256, &decoded.entries[0].sha256);
+    try std.testing.expectEqualSlices(u8, &e[0].torrent_descriptor_hash, &decoded.entries[0].torrent_descriptor_hash);
+    try std.testing.expectEqualSlices(u8, &e[1].sha256, &decoded.entries[1].sha256);
+    try std.testing.expectEqualSlices(u8, &e[1].torrent_descriptor_hash, &decoded.entries[1].torrent_descriptor_hash);
+    try std.testing.expectEqualStrings("a", decoded.entries[0].path);
+    try std.testing.expectEqualStrings("b", decoded.entries[1].path);
+    // Canonical bytes must be a pure function of the release: re-canonicalizing
+    // the decoded release yields identical bytes.
+    const cb2 = try canonicalBytes(allocator, decoded);
+    defer allocator.free(cb2);
+    try std.testing.expectEqualSlices(u8, cb, cb2);
 }
 
 test "manifest: validate rejects bad version" {

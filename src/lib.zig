@@ -42,6 +42,7 @@ pub const manifest = @import("manifest.zig");
 pub const json = @import("json.zig");
 pub const hf_catalog = @import("hf_catalog.zig");
 pub const anchor = @import("anchor.zig");
+pub const rungate = @import("rungate.zig");
 
 test {
     _ = bencode;
@@ -87,5 +88,6 @@ test {
     _ = json;
     _ = hf_catalog;
     _ = anchor;
+    _ = rungate;
     _ = @import("integration_test.zig");
 }

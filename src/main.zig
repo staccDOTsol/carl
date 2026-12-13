@@ -229,6 +229,8 @@ pub fn main(init: std.process.Init) !void {
         try cmdTrustImport(nostr_ctx, allocator, stdout, args[2]);
     } else if (std.mem.eql(u8, command, "trust-gen")) {
         try cmdTrustGen(init.io, nostr_ctx, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "run-gate")) {
+        try cmdRunGate(init.io, nostr_ctx, allocator, stdout, args[2..]);
     } else {
         log.err("unknown command: {s}", .{command});
         std.process.exit(1);
@@ -381,6 +383,24 @@ fn printUsage(io: std.Io) void {
         \\           leaf_not_included | invalid_record. Exit 0 iff
         \\           confirmed (the ONLY admissible state — a hash on chain
         \\           is never sufficient by itself).
+        \\  run-gate --manifest <envelope.btr> --record <record.btr> --proof <proof.btr>
+        \\           --head-height N --store <dir> [--source <base-url>]...
+        \\           [--block-at-record HEX] [--trust-record <record.btr>]
+        \\           [--profile <profile.btr>] [--hf-store <dir>]
+        \\           [--fast-adopt] [--free-bytes N]
+        \\           the run gate (spec S3): resolve the TRUSTED manifest
+        \\           (envelope signature + pinned signer) and the anchor
+        \\           inclusion (only `confirmed` is admissible) then adopt or
+        \\           fetch every required file, validate full-file
+        \\           SHA-256+length, atomically admit immutable
+        \\           content-addressed objects (<store>/objects/<sha256>) and
+        \\           print the EXACT objects for the runner to open.
+        \\           --source repeats mirror origins, tried in order
+        \\           (corrupt bytes from one source are discarded and the
+        \\           next is used: retry, never bypass). Corrupt stored
+        \\           objects are quarantined, never run. Exit 0 on
+        \\           admission; 3 = manifest not anchor-admissible;
+        \\           1 = any other explicit gate failure.
         \\  daemon [--port p] [--bt-port p] [--route direct|proxy|tor|i2p] [--socks url]
         \\         [--i2p-sam host:port] [--download-dir d] [--token tok] [--parent-pid pid]
         \\         [--tor-control host:port] [--tor-cookie path] [--tor-onion-port p]
@@ -3377,6 +3397,201 @@ fn cmdAnchorCheck(io: std.Io, allocator: std.mem.Allocator, stdout: anytype, arg
     // MUST flush before process.exit (buffered writer).
     try stdout.flush();
     std.process.exit(if (carl.anchor.admissible(state)) 0 else 3);
+}
+
+/// `carl run-gate` — the run gate (spec S3): trusted manifest + anchor ->
+/// adopt/fetch -> full-file verify -> atomic immutable admission -> exact
+/// objects for the runner. Every failure state is explicit; no bypass.
+fn cmdRunGate(
+    io: std.Io,
+    ctx: carl.nostr_config.Context,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    args: []const [:0]const u8,
+) !void {
+    const usage = "usage: carl run-gate --manifest <envelope.btr> --record <record.btr> --proof <proof.btr> --head-height N --store <dir> [--source <base-url>]... [--block-at-record HEX] [--trust-record <record.btr>] [--profile <profile.btr>] [--hf-store <dir>] [--fast-adopt] [--free-bytes N]";
+    const manifest_path = parseFlag(args, "--manifest") orelse {
+        log.err("{s}", .{usage});
+        std.process.exit(1);
+    };
+    const record_path = parseFlag(args, "--record") orelse {
+        log.err("{s}", .{usage});
+        std.process.exit(1);
+    };
+    const proof_path = parseFlag(args, "--proof") orelse {
+        log.err("{s}", .{usage});
+        std.process.exit(1);
+    };
+    const store_dir = parseFlag(args, "--store") orelse {
+        log.err("{s}", .{usage});
+        std.process.exit(1);
+    };
+    const head_s = parseFlag(args, "--head-height") orelse {
+        log.err("run-gate: --head-height required (chain observation)", .{});
+        std.process.exit(1);
+    };
+    const head_height = std.fmt.parseUnsigned(u64, head_s, 10) catch {
+        log.err("run-gate: --head-height is not a number", .{});
+        std.process.exit(1);
+    };
+
+    var block_at_record: ?[32]u8 = null;
+    if (parseFlag(args, "--block-at-record")) |bar_s| {
+        var bid: [32]u8 = undefined;
+        if (!hexToArr(&bid, bar_s)) {
+            log.err("run-gate: --block-at-record is not 64 lowercase hex chars", .{});
+            std.process.exit(1);
+        }
+        block_at_record = bid;
+    }
+
+    const sources = try parseFlagAll(args, "--source", allocator);
+    defer allocator.free(sources);
+
+    const envelope_bytes = readAnchorFile(io, allocator, manifest_path, "manifest envelope");
+    defer allocator.free(envelope_bytes);
+
+    // Trust record: explicit file (must decode, validate, and verify) or the
+    // active store / bundled pinned root.
+    var trust_rec: carl.trust.TrustRecord = undefined;
+    var trust_source: []const u8 = "?";
+    if (parseFlag(args, "--trust-record")) |tp| {
+        const tb = readAnchorFile(io, allocator, tp, "trust record");
+        defer allocator.free(tb);
+        trust_rec = carl.trust.decode(allocator, tb) catch |err| {
+            log.err("run-gate: bad trust record '{s}': {}", .{ tp, err });
+            std.process.exit(1);
+        };
+        carl.trust.validate(trust_rec) catch |err| {
+            log.err("run-gate: trust record '{s}' invalid: {}", .{ tp, err });
+            std.process.exit(1);
+        };
+        if (!try carl.trust.verifySignature(trust_rec, allocator)) {
+            log.err("run-gate: trust record '{s}' signature invalid", .{tp});
+            std.process.exit(1);
+        }
+        trust_source = tp;
+    } else {
+        const active = carl.trust.loadActive(ctx, allocator) catch |err| {
+            log.err("run-gate: cannot load active trust record: {}", .{err});
+            std.process.exit(1);
+        };
+        trust_rec = active.record;
+        trust_source = @tagName(active.source);
+    }
+    defer trust_rec.deinit(allocator);
+
+    const rec_bytes = readAnchorFile(io, allocator, record_path, "anchor record");
+    defer allocator.free(rec_bytes);
+    const rec = carl.anchor.decodeRecord(allocator, rec_bytes) catch |err| {
+        log.err("run-gate: bad anchor record '{s}': {}", .{ record_path, err });
+        std.process.exit(1);
+    };
+    defer rec.deinit(allocator);
+
+    const proof_bytes = readAnchorFile(io, allocator, proof_path, "proof");
+    defer allocator.free(proof_bytes);
+    var proof = carl.anchor.proofFromBencode(allocator, proof_bytes) catch |err| {
+        log.err("run-gate: bad proof '{s}': {}", .{ proof_path, err });
+        std.process.exit(1);
+    };
+    defer proof.deinit(allocator);
+
+    var profile: ?carl.manifest.RunProfile = null;
+    if (parseFlag(args, "--profile")) |pp| {
+        const pb = readAnchorFile(io, allocator, pp, "run profile");
+        defer allocator.free(pb);
+        profile = carl.manifest.decodeProfile(allocator, pb) catch |err| {
+            log.err("run-gate: bad run profile '{s}': {}", .{ pp, err });
+            std.process.exit(1);
+        };
+    }
+    defer if (profile) |*p| p.deinit(allocator);
+
+    var snap: ?carl.hf_catalog.Snapshot = null;
+    if (parseFlag(args, "--hf-store")) |hs| {
+        snap = carl.hf_catalog.loadLatest(io, allocator, hs) catch |err| {
+            log.err("run-gate: cannot load catalog snapshot from '{s}': {}", .{ hs, err });
+            std.process.exit(1);
+        };
+    }
+    defer if (snap) |*s| s.deinit(allocator);
+
+    var opts = carl.rungate.Options{
+        .io = io,
+        .allocator = allocator,
+        .now = @intCast(std.Io.Clock.real.now(io).toSeconds()),
+        .envelope_bytes = envelope_bytes,
+        .trust_record = &trust_rec,
+        .anchor_record = &rec,
+        .anchor_proof = &proof,
+        .head_height = head_height,
+        .block_at_record = block_at_record,
+        .store_dir = store_dir,
+        .fetch_bases = sources,
+        .fast_adopt = parseFlagPresent(args, "--fast-adopt"),
+    };
+    if (profile) |*p| opts.profile = p;
+    if (snap) |*s| opts.hf_snapshot = s;
+    if (parseFlag(args, "--free-bytes")) |fb_s| {
+        opts.disk_free_bytes = std.fmt.parseUnsigned(u64, fb_s, 10) catch {
+            log.err("run-gate: --free-bytes is not a number", .{});
+            std.process.exit(1);
+        };
+    }
+
+    var rep = carl.rungate.run(opts) catch |err| {
+        // Explicit failure states (spec S3): structured, never a bypass.
+        // rc 3 = anchor not admissible (consistent with anchor-check);
+        // rc 1 = every other gate failure.
+        try stdout.print("run-gate: FAIL {s}\n", .{@errorName(err)});
+        try stdout.flush();
+        std.process.exit(if (err == error.NotAdmissible) 3 else 1);
+    };
+    defer rep.deinit(allocator);
+
+    const md_hex = hexOut(&rep.manifest_digest);
+    const signer_hex = try keyHex(rep.release.mirror_signer, allocator);
+    defer allocator.free(signer_hex);
+    const trust_signer_hex = try keyHex(trust_rec.signer, allocator);
+    defer allocator.free(trust_signer_hex);
+
+    try stdout.print(
+        \\manifest:   repo={s} rev={s} provider={s} license={s} redistribution={s}
+        \\            signer={s} digest={s}
+        \\anchor:     state={s} admissible={} network={s} block_ref={d} required_depth={d}
+        \\availability: {s} {s}
+        \\trust:      source={s} signer={s}
+        \\
+    , .{
+        rep.release.repo_id,                      rep.release.upstream_revision,
+        rep.release.provider,                     rep.release.license,
+        @tagName(rep.release.redistribution),     signer_hex,
+        &md_hex,                                  @tagName(rep.anchor_state),
+        carl.anchor.admissible(rep.anchor_state), rec.network,
+        rec.block_ref,                            rec.required_depth,
+        rep.availability_state,                   rep.availability_detail,
+        trust_source,                             trust_signer_hex,
+    });
+    for (rep.entries) |e| {
+        try stdout.print(
+            \\  [{s:<7}] {s} ({d} B) sha256={s} -> {s}{s}
+            \\
+        , .{
+            @tagName(e.outcome), e.path,                                                        e.byte_length, &e.sha256_hex,
+            e.object_path,       if (e.rehash_skipped) " (rehash skipped: fast-adopt)" else "",
+        });
+    }
+    try stdout.print(
+        \\gate: ADMITTED adopted={d} fetched={d} store={s}
+        \\
+    , .{ rep.adopted_count, rep.fetched_count, store_dir });
+    if (rep.profile_runner.len != 0) {
+        try stdout.print("profile:  runner={s} (release digest bound)\n", .{rep.profile_runner});
+    }
+    try stdout.print("RUN_GATE_OK\n", .{});
+    // MUST flush before any process.exit (buffered writer).
+    try stdout.flush();
 }
 
 fn hexToArr(out: *[32]u8, s: []const u8) bool {
