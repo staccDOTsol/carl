@@ -1,5 +1,6 @@
 /// Per-peer connection state machine for BitTorrent wire protocol.
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const wire = @import("wire.zig");
 const piece_mod = @import("piece.zig");
@@ -319,11 +320,13 @@ pub const PeerConnection = struct {
             self.state = .disconnected;
             return error.ConnectionFailed;
         }
-        _ = std.c.fcntl(
-            sock,
-            std.c.F.SETFD,
-            @as(c_int, std.posix.FD_CLOEXEC),
-        );
+        if (comptime builtin.os.tag != .windows) {
+            _ = std.c.fcntl(
+                sock,
+                std.c.F.SETFD,
+                @as(c_int, std.posix.FD_CLOEXEC),
+            );
+        }
         errdefer _ = std.c.close(sock);
 
         setSocketBuffers(sock);
@@ -462,11 +465,13 @@ pub const PeerConnection = struct {
             self.state = .disconnected;
             return error.ConnectionFailed;
         }
-        _ = std.c.fcntl(
-            sock,
-            std.c.F.SETFD,
-            @as(c_int, std.posix.FD_CLOEXEC),
-        );
+        if (comptime builtin.os.tag != .windows) {
+            _ = std.c.fcntl(
+                sock,
+                std.c.F.SETFD,
+                @as(c_int, std.posix.FD_CLOEXEC),
+            );
+        }
 
         errdefer _ = std.c.close(sock);
         setSocketBuffers(sock);

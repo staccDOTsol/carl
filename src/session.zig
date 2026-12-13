@@ -16,6 +16,8 @@ const dht_mod = @import("dht.zig");
 const nostr_config = @import("nostr_config.zig");
 const proxy_mod = @import("proxy.zig");
 const i2p_sam = @import("i2p_sam.zig");
+const resume_data = @import("resume_data.zig");
+const builtin = @import("builtin");
 
 const Net = std.Io.net;
 const IpAddress = Net.IpAddress;
@@ -72,7 +74,13 @@ pub const OnComplete = struct {
 /// written from a signal handler and read from event loop / test threads.
 pub var shutdown_requested = std.atomic.Value(bool).init(false);
 
-fn sigintHandler(_: std.posix.SIG) callconv(.c) void {
+// SIGINT wiring is POSIX-only: on Windows std.posix.SIG/Sigaction do not
+// exist, and Ctrl-C arrives through the console instead (default behavior:
+// the process dies, and the resume record's throttled saves + completion
+// flush are what make that survivable).
+const SigT = if (builtin.os.tag == .windows) void else std.posix.SIG;
+
+fn sigintHandler(_: SigT) callconv(.c) void {
     shutdown_requested.store(true, .release);
 }
 
@@ -168,6 +176,12 @@ pub const Session = struct {
     // on-disk pieces — instead of re-bootstrapping a magnet. Guarded by
     // `snapshot_mutex`; freed in deinit. Defaulted so init need not set it.
     torrent_blob: ?[]u8 = null,
+
+    // Persisted verified-piece record (resume_data): the daemon/session saves
+    // it on a throttled tick and at completion; `init` reloads it so a restart
+    // restores the bitfield with zero re-hashing. A stamp change, failed
+    // spot-check, or corrupt record falls back to the full on-disk scan.
+    resume_record: resume_data.Resume = .{ .info_hash = [_]u8{0} ** 20 },
 
     // Cross-thread progress snapshot. The daemon reads live progress from
     // another thread; rather than have it touch `our_bitfield`/`peers` (which
@@ -371,27 +385,45 @@ pub const Session = struct {
             return error.StorageInitFailed;
         errdefer store.deinit();
 
-        // Verify existing pieces (resume + seed)
+        // Verify existing pieces (resume + seed). Prefer the persisted
+        // verified bitfield (resume_data): a record hit restores it with zero
+        // re-hashing. A miss, a changed content stamp, a failed spot-check, or
+        // a corrupt record all fall through to the full scan below, which
+        // re-checks every piece from the on-disk bytes (untrusted resumed
+        // bytes); the scan result is then persisted so the next start skips
+        // the scan again.
+        var resume_state: resume_data.Resume = .{ .info_hash = info_hash };
+        const resume_ident: resume_data.Key = .{
+            .info_hash = info_hash,
+            .piece_length = @intCast(meta.piece_length),
+            .total_length = total_length,
+            .num_pieces = num_pieces,
+            .num_files = @intCast(meta.files.len),
+        };
         {
-            var stderr_buffer: [1024]u8 = undefined;
-            var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buffer);
-            const stderr = &stderr_writer.interface;
-            defer stderr.flush() catch {};
-
-            stderr.print("verifying existing pieces...\n", .{}) catch {};
-            for (0..num_pieces) |i| {
-                const idx: u32 = @intCast(i);
-                const plen = piece_mod.pieceLength(idx, meta.piece_length, total_length);
-                const data = store.readPiece(allocator, idx, plen) catch continue;
-                defer allocator.free(data);
-                const hash = piece_mod.pieceHash(meta.pieces, idx) orelse continue;
-                if (piece_mod.verifyPiece(data, hash)) {
-                    our_bitfield.setPiece(idx);
+            // Log through std.log like every other session message: the
+            // direct stderr writer races std.log's writer on fd 2 and the
+            // E2E log assertions (and human readers) get garbled/lost lines.
+            if (resume_state.load(io, allocator, &store, resume_ident, meta.pieces)) |loaded| {
+                our_bitfield.deinit(allocator);
+                our_bitfield = loaded;
+                log.info("resume: {d}/{d} pieces restored from verified record; skipping re-verify", .{ our_bitfield.count(), num_pieces });
+            } else {
+                log.info("verifying existing pieces...", .{});
+                for (0..num_pieces) |i| {
+                    const idx: u32 = @intCast(i);
+                    const plen = piece_mod.pieceLength(idx, meta.piece_length, total_length);
+                    const data = store.readPiece(allocator, idx, plen) catch continue;
+                    defer allocator.free(data);
+                    const hash = piece_mod.pieceHash(meta.pieces, idx) orelse continue;
+                    if (piece_mod.verifyPiece(data, hash)) {
+                        our_bitfield.setPiece(idx);
+                    }
                 }
-            }
-            const verified = our_bitfield.count();
-            if (verified > 0) {
-                stderr.print("resume: {d}/{d} pieces already verified\n", .{ verified, num_pieces }) catch {};
+                const verified = our_bitfield.count();
+                if (verified > 0) {
+                    log.info("resume: {d}/{d} pieces already verified", .{ verified, num_pieces });
+                }
             }
         }
 
@@ -424,6 +456,7 @@ pub const Session = struct {
             .nostr_ctx = nostr_ctx,
             .meta = meta,
             .info_hash = info_hash,
+            .resume_record = resume_state,
             .peer_id = peer_id,
             .our_bitfield = our_bitfield,
             .store = store,
@@ -465,6 +498,25 @@ pub const Session = struct {
         };
     }
 
+    /// The resume record's identity key, from the session's current geometry.
+    /// After a magnet resolves, this reflects the resolved torrent.
+    fn resumeKey(self: *const Session) resume_data.Key {
+        return .{
+            .info_hash = self.info_hash,
+            .piece_length = @intCast(self.piece_len),
+            .total_length = self.total_length,
+            .num_pieces = self.num_pieces,
+            .num_files = @intCast(self.meta.files.len),
+        };
+    }
+
+    /// Persist the verified bitfield if anything changed since the last save
+    /// (rate-limited by the record's own dirty/interval bookkeeping; a no-op
+    /// when clean, within the interval, or with files already closed).
+    fn persistResume(self: *Session, now: i64) void {
+        self.resume_record.maybeSave(self.io, self.allocator, &self.store, self.resumeKey(), self.our_bitfield, now);
+    }
+
     pub fn deinit(self: *Session) void {
         var it = self.active_pieces.iterator();
         while (it.next()) |entry| {
@@ -493,6 +545,9 @@ pub const Session = struct {
         if (self.src_tracker_url) |u| self.allocator.free(u);
         self.allocator.free(self.output_dir);
         self.our_bitfield.deinit(self.allocator);
+        // Graceful-shutdown persistence: flush the verified bitfield while
+        // the files are still open (a no-op when clean or already saved).
+        self.persistResume(std.Io.Clock.real.now(self.io).toSeconds());
         self.store.deinit();
         // The magnet path replaces `meta` with a session-owned copy; free it.
         // The original caller-owned `meta` is freed by the caller.
@@ -845,21 +900,23 @@ pub const Session = struct {
         var stdout_buffer: [0]u8 = .{};
         var stdout_writer = std.Io.File.stdout().writer(self.io, &stdout_buffer);
         const stdout = &stdout_writer.interface;
-
-        var stderr_buffer: [0]u8 = .{};
-        var stderr_writer = std.Io.File.stderr().writer(self.io, &stderr_buffer);
-        const stderr = &stderr_writer.interface;
+        // NOTE: no ad-hoc stderr writer here. Every File.stderr().writer()
+        // instance starts writing at file offset 0 and clobbers the head of
+        // the log (it raced std.log's appends); stderr messages go through
+        // std.log like everywhere else.
         // Start the re-discovery clock now so the first retry waits a full
         // interval after any startup discovery the caller already ran.
         self.last_peer_discovery_s =
             std.Io.Clock.real.now(self.io).toSeconds();
 
-        const act = std.posix.Sigaction{
-            .handler = .{ .handler = sigintHandler },
-            .mask = std.posix.sigemptyset(),
-            .flags = 0,
-        };
-        std.posix.sigaction(std.posix.SIG.INT, &act, null);
+        if (comptime builtin.os.tag != .windows) {
+            const act = std.posix.Sigaction{
+                .handler = .{ .handler = sigintHandler },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            };
+            std.posix.sigaction(std.posix.SIG.INT, &act, null);
+        }
 
         if (self.proxy) |px| {
             log.info(
@@ -883,7 +940,7 @@ pub const Session = struct {
         const has_trackers = (self.meta.announce.len > 0) or (self.meta.announce_list != null);
         if (!self.tor_hidden) {
             if (has_trackers) {
-                stderr.print("announcing to tracker...\n", .{}) catch {};
+                log.info("announcing to tracker...", .{});
             }
             self.doMultiTrackerAnnounce(.started) catch |err| {
                 if (has_trackers) {
@@ -911,6 +968,23 @@ pub const Session = struct {
                     // outlive completion (the daemon keeps it registered until
                     // removal), and a finished download must not hold its
                     // files open — that blocks other programs from using them.
+                    // Persist the final verified record first: after
+                    // closeFiles the save would be a no-op. FORCE it (not
+                    // maybeSave): a download that finishes inside the 20s
+                    // save interval would otherwise leave the on-disk record
+                    // describing the partial file from the first throttled
+                    // save, and the next start would stamp-mismatch into a
+                    // full re-scan instead of a zero-re-hash restore. One
+                    // fsync per completed download is the right cost.
+                    if (self.resume_record.dirty) {
+                        self.resume_record.save(
+                            self.io,
+                            self.allocator,
+                            &self.store,
+                            self.resumeKey(),
+                            self.our_bitfield,
+                        );
+                    }
                     self.store.closeFiles();
                     self.running = false;
                     break;
@@ -973,11 +1047,11 @@ pub const Session = struct {
         }
 
         if (shutdown_requested.load(.acquire)) {
-            stderr.print("\nshutting down gracefully...\n", .{}) catch {};
+            log.info("shutting down gracefully...", .{});
         }
         if (!self.tor_hidden) {
             self.doMultiTrackerAnnounce(.stopped) catch {};
-            stderr.print("sent stopped announce to tracker\n", .{}) catch {};
+            log.info("sent stopped announce to tracker", .{});
         }
     }
 
@@ -1263,6 +1337,8 @@ pub const Session = struct {
                 self.our_bitfield.setPiece(pd.index);
                 self.downloaded += pp_ptr.piece_len;
                 self.have_pieces.store(self.our_bitfield.count(), .monotonic);
+                self.resume_record.dirty = true;
+                self.persistResume(std.Io.Clock.real.now(self.io).toSeconds());
 
                 self.printProgress() catch {};
 
@@ -1888,11 +1964,7 @@ pub const Session = struct {
         }
         if (missing > 0 and missing == active and missing <= 5) {
             self.endgame_active = true;
-            const stderr_file = std.Io.File.stderr();
-            var stderr_buffer: [0]u8 = .{};
-            var stderr_writer = stderr_file.writer(self.io, &stderr_buffer);
-            const stderr = &stderr_writer.interface;
-            stderr.print("endgame mode: {d} pieces remaining\n", .{missing}) catch {};
+            log.info("endgame mode: {d} pieces remaining", .{missing});
         }
     }
 
@@ -2162,6 +2234,12 @@ pub const Session = struct {
                 pd.run(pd.ctx);
             }
         }
+
+        // Periodic resume persistence: no-op unless something changed since
+        // the last save and the record's interval elapsed. A daemon session
+        // lives for hours and never reaches deinit promptly; this is what
+        // keeps its resume record fresh through a crash/SIGKILL window.
+        self.persistResume(now);
     }
 
     // --- Multi-tracker announce (BEP 12 + BEP 15) ---
@@ -2256,10 +2334,7 @@ pub const Session = struct {
         defer resp.deinit(self.allocator);
 
         if (resp.failure_reason) |reason| {
-            var stderr_buffer: [0]u8 = .{};
-            var stderr_writer = std.Io.File.stderr().writer(self.io, &stderr_buffer);
-            const stderr = &stderr_writer.interface;
-            stderr.print("tracker error: {s}\n", .{reason}) catch {};
+            log.warn("tracker error: {s}", .{reason});
             return;
         }
 
@@ -2274,13 +2349,21 @@ pub const Session = struct {
         self.src_announce_interval_s.store(@intCast(resp.interval), .monotonic);
         self.src_last_announce_s.store(self.last_announce_time, .monotonic);
 
-        var stderr_buffer: [0]u8 = .{};
-        var stderr_writer = std.Io.File.stderr().writer(self.io, &stderr_buffer);
-        const stderr = &stderr_writer.interface;
-        stderr.print("tracker: {d} peers", .{resp.peers.len}) catch {};
-        if (resp.complete) |c| stderr.print(", {d} seeders", .{c}) catch {};
-        if (resp.incomplete) |ic| stderr.print(", {d} leechers", .{ic}) catch {};
-        stderr.print("\n", .{}) catch {};
+        {
+            var buf: [160]u8 = undefined;
+            var len: usize = 0;
+            const head = std.fmt.bufPrint(buf[len..], "tracker: {d} peers", .{resp.peers.len}) catch buf[len..len];
+            len += head.len;
+            if (resp.complete) |c| {
+                const s = std.fmt.bufPrint(buf[len..], ", {d} seeders", .{c}) catch buf[len..len];
+                len += s.len;
+            }
+            if (resp.incomplete) |ic| {
+                const s = std.fmt.bufPrint(buf[len..], ", {d} leechers", .{ic}) catch buf[len..len];
+                len += s.len;
+            }
+            log.info("{s}", .{buf[0..len]});
+        }
 
         // Cache the peer list so maintenance can replenish the pool as
         // unreachable peers are pruned (a single connect burst finds only the
@@ -2603,8 +2686,6 @@ pub const Session = struct {
         defer st.unref(allocator);
         defer {
             st.mutex.lockUncancelable(st.io);
-            // work
-            st.mutex.unlock(st.io);
             st.query_active = false;
             st.mutex.unlock(st.io);
         }
@@ -2623,8 +2704,6 @@ pub const Session = struct {
         d.start() catch {
             log.warn("DHT failed to start", .{});
             st.mutex.lockUncancelable(st.io);
-            // work
-            st.mutex.unlock(st.io);
             st.failed = true;
             st.mutex.unlock(st.io);
             return;
@@ -2644,12 +2723,11 @@ pub const Session = struct {
 
         const peers = d.getPeers(allocator, info_hash, &st.cancel) catch {
             // Don't cold-bootstrap again on the very next maintenance tick.
-            st.mutex.lockUncancelable(st.io);
-            // work
-            st.mutex.unlock(st.io);
-            st.retry_after =
+            const retry =
                 std.Io.Clock.real.now(st.io).toSeconds() +
                 dht_retry_backoff_secs;
+            st.mutex.lockUncancelable(st.io);
+            st.retry_after = retry;
             st.mutex.unlock(st.io);
             return;
         };
@@ -2803,6 +2881,8 @@ pub const Session = struct {
         self.downloaded += plen;
         self.block_bytes_in += plen;
         self.have_pieces.store(self.our_bitfield.count(), .monotonic);
+        self.resume_record.dirty = true;
+        self.persistResume(std.Io.Clock.real.now(self.io).toSeconds());
 
         self.printProgress() catch {};
 

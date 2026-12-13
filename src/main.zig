@@ -701,6 +701,10 @@ fn cmdDownload(ctx: carl.nostr_config.Context, io: std.Io, allocator: std.mem.Al
         };
         defer session.deinit();
         session.info_hash = ml.info_hash; // Use magnet's hash, not SHA1("")
+        // The resume record is keyed by info hash (record path + identity);
+        // keep it in step with the corrected identity, or a magnet session
+        // would save/load records under the SHA1("") path.
+        session.resume_record.info_hash = ml.info_hash;
         session.metadata_download = carl.extension.MetadataDownload.init(allocator, ml.info_hash);
         session.metadata_only = true;
         session.seed_after_complete = want_seed;

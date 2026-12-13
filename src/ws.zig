@@ -14,6 +14,7 @@
 //! never hang forever on a silent relay.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
 const Net = std.Io.net;
@@ -952,11 +953,13 @@ fn connectIp4Bounded(
         }
     }
 
-    _ = std.c.fcntl(
-        sock,
-        std.c.F.SETFD,
-        @as(c_int, std.posix.FD_CLOEXEC),
-    );
+    if (comptime builtin.os.tag != .windows) {
+        _ = std.c.fcntl(
+            sock,
+            std.c.F.SETFD,
+            @as(c_int, std.posix.FD_CLOEXEC),
+        );
+    }
 
     const flags = std.c.fcntl(
         sock,

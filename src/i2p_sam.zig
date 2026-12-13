@@ -23,6 +23,7 @@
 //! See docs/i2p.md. The handshake is synchronous and blocking (bounded by
 //! SO_SNDTIMEO/SO_RCVTIMEO), matching proxy.zig.
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const posix = std.posix;
 
@@ -142,11 +143,13 @@ fn connectIp4Bounded(
         }
     }
 
-    _ = std.c.fcntl(
-        sock,
-        std.c.F.SETFD,
-        @as(c_int, std.posix.FD_CLOEXEC),
-    );
+    if (comptime builtin.os.tag != .windows) {
+        _ = std.c.fcntl(
+            sock,
+            std.c.F.SETFD,
+            @as(c_int, std.posix.FD_CLOEXEC),
+        );
+    }
 
     const flags = std.c.fcntl(
         sock,
@@ -421,11 +424,13 @@ pub fn classifyBridge(
 
     defer _ = std.c.close(sock);
 
-    _ = std.c.fcntl(
-        sock,
-        std.c.F.SETFD,
-        @as(c_int, std.posix.FD_CLOEXEC),
-    );
+    if (comptime builtin.os.tag != .windows) {
+        _ = std.c.fcntl(
+            sock,
+            std.c.F.SETFD,
+            @as(c_int, std.posix.FD_CLOEXEC),
+        );
+    }
 
     const flags = std.c.fcntl(
         sock,

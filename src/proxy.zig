@@ -18,6 +18,7 @@
 /// `connectThroughProxyAddr` returns, the stream is a transparent tunnel to the
 /// target and is ready for the BitTorrent handshake.
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const tls = std.crypto.tls;
 
@@ -581,11 +582,13 @@ fn connectIp4Bounded(
         }
     }
 
-    _ = std.c.fcntl(
-        sock,
-        std.c.F.SETFD,
-        @as(c_int, std.posix.FD_CLOEXEC),
-    );
+    if (comptime builtin.os.tag != .windows) {
+        _ = std.c.fcntl(
+            sock,
+            std.c.F.SETFD,
+            @as(c_int, std.posix.FD_CLOEXEC),
+        );
+    }
 
     const flags = std.c.fcntl(
         sock,
@@ -701,11 +704,13 @@ pub fn classifySocks5(
     defer _ = std.c.close(sock);
 
     // macOS does not accept SOCK.CLOEXEC in the socket type here.
-    _ = std.c.fcntl(
-        sock,
-        std.c.F.SETFD,
-        @as(c_int, std.posix.FD_CLOEXEC),
-    );
+    if (comptime builtin.os.tag != .windows) {
+        _ = std.c.fcntl(
+            sock,
+            std.c.F.SETFD,
+            @as(c_int, std.posix.FD_CLOEXEC),
+        );
+    }
 
     const flags = std.c.fcntl(
         sock,

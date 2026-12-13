@@ -99,6 +99,15 @@ chk "gate rerun rc=0" "0" "$RC"
 grep -q "RUN_GATE_OK" "$W/gate2.out" && note "PASS: rerun RUN_GATE_OK (adopt path)" || { note "FAIL: rerun"; cat "$W/gate2.out"; fail=1; }
 grep -q "fetched=0" "$W/gate2.out" && note "PASS: rerun fetched=0 (no re-download)" || { note "FAIL: rerun fetched"; fail=1; }
 
+# ---------- 5b. fast-adopt: unchanged immutable object is NOT re-hashed -------
+# Spec line 36: "no rehash of unchanged immutable objects for UI" — the gate
+# trusts the admission record + content-addressed name and reports the skip.
+$GATE --fast-adopt > "$W/gate-fast.out" 2>&1; RC=$?
+chk "fast-adopt rc=0" "0" "$RC"
+grep -q "RUN_GATE_OK" "$W/gate-fast.out" && note "PASS: fast-adopt RUN_GATE_OK" || { note "FAIL: fast-adopt"; cat "$W/gate-fast.out"; fail=1; }
+grep -q "rehash skipped: fast-adopt" "$W/gate-fast.out" && note "PASS: fast-adopt skipped rehash of the admitted object" || { note "FAIL: no rehash-skip marker"; cat "$W/gate-fast.out"; fail=1; }
+grep -q "fetched=0" "$W/gate-fast.out" && note "PASS: fast-adopt fetched=0" || { note "FAIL: fast-adopt fetched"; fail=1; }
+
 # ---------- 6. negative: tampered envelope -----------------------------------
 python3 - "$W/envelope.btr" "$W/tampered.btr" <<'EOF'
 import sys
