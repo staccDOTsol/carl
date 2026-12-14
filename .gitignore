@@ -7,3 +7,4 @@ zig-cache/
 desktop/src-tauri/binaries/
 
 zig-pkg/
+dist/
