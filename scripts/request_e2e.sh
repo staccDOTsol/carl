@@ -124,6 +124,28 @@ ck status_blank_stream2 1 "$CARL" job-status-sign --job-id "$JOB_ID" --state com
 ck status_bogus_state 1 "$CARL" job-status-sign --job-id "$JOB_ID" --state "half-done" --sk "$WORKER_SK" --out "$D/s6.btr"
 ck status_zero_job 1 "$CARL" job-status-sign --job-id "$(printf '0%.0s' $(seq 64))" --state queued --sk "$WORKER_SK" --out "$D/s7.btr"
 
+echo "== 8b. explicit terminal states: truncated / tool_failure / failed (detail mandatory; truncated must be <100%) =="
+ckg status_truncated 0 "state=truncated" \
+  "$CARL" job-status-sign --job-id "$JOB_ID" --state truncated --progress 42 --detail "stream ended early" \
+    --sk "$WORKER_SK" --out "$D/s8.btr"
+ckg status_truncated_show 0 "valid:    yes" "$CARL" request-show "$D/s8.btr"
+ckg status_tool_failure 0 "state=tool_failure" \
+  "$CARL" job-status-sign --job-id "$JOB_ID" --state tool_failure --progress 60 --detail "tool=web_search error=timeout" \
+    --sk "$WORKER_SK" --out "$D/s9.btr"
+ckg status_failed 0 "state=failed" \
+  "$CARL" job-status-sign --job-id "$JOB_ID" --state failed --detail "connection reset by peer" \
+    --sk "$WORKER_SK" --out "$D/s10.btr"
+ck status_truncated_blank 1 "$CARL" job-status-sign --job-id "$JOB_ID" --state truncated --progress 42 --detail "" \
+  --sk "$WORKER_SK" --out "$D/s11.btr"
+ck status_truncated_100 1 "$CARL" job-status-sign --job-id "$JOB_ID" --state truncated --progress 100 --detail "x" \
+  --sk "$WORKER_SK" --out "$D/s12.btr"
+ck status_tool_failure_blank 1 "$CARL" job-status-sign --job-id "$JOB_ID" --state tool_failure --detail "" \
+  --sk "$WORKER_SK" --out "$D/s13.btr"
+ck status_failed_blank 1 "$CARL" job-status-sign --job-id "$JOB_ID" --state failed --detail "" \
+  --sk "$WORKER_SK" --out "$D/s14.btr"
+ck status_cancelled_blank 1 "$CARL" job-status-sign --job-id "$JOB_ID" --state cancelled --detail "" \
+  --sk "$WORKER_SK" --out "$D/s15.btr"
+
 echo "== 9. receipt-sign: zero-byte receipt rejected, real receipt accepted =="
 ck receipt_zero_len 1 "$CARL" receipt-sign --job-id "$JOB_ID" --output-digest "$OUTPUT_DIGEST" --output-length 0 \
   --sk "$WORKER_SK" --out "$D/r1.btr"

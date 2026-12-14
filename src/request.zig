@@ -131,7 +131,7 @@ pub const JobStatus = struct {
     version: u32,
     worker_key: secp.PublicKey,
     job_id: [32]u8, // = job_id(request, quote)
-    state: []const u8, // "queued", "running", "completed", "failed", "cancelled"
+    state: []const u8, // "queued", "running", "completed", "failed", "cancelled", "truncated", "tool_failure"
     progress: u32, // 0..100
     detail: []const u8, // human-readable status
     updated_at: i64, // unix seconds
@@ -230,7 +230,7 @@ fn isToken(s: []const u8, max_len: usize) bool {
 }
 
 fn isValidState(s: []const u8) bool {
-    const valid = [_][]const u8{ "queued", "running", "completed", "failed", "cancelled" };
+    const valid = [_][]const u8{ "queued", "running", "completed", "failed", "cancelled", "truncated", "tool_failure" };
     for (valid) |v| {
         if (std.mem.eql(u8, s, v)) return true;
     }
@@ -807,7 +807,10 @@ pub fn validateQuote(q: Quote) ValidationError!void {
 /// updated_at > 0. Enforces the "never report a blank stream as completed"
 /// rule: `completed` requires progress == 100 AND non-empty detail (the
 /// output digest travels in the Receipt; a completed status with no evidence
-/// is a blank stream).
+/// is a blank stream). Every TERMINAL state (failed/cancelled/truncated/
+/// tool_failure) must carry non-empty detail — a terminal state with no
+/// evidence is as opaque as a blank stream; `truncated` additionally requires
+/// progress < 100 (a stream truncated at 100% is a contradiction).
 pub fn validateStatus(st: JobStatus) ValidationError!void {
     try requireVersion(st.version, STATUS_VERSION);
     try requireNonZeroKey(st.worker_key);
@@ -820,6 +823,14 @@ pub fn validateStatus(st: JobStatus) ValidationError!void {
         if (st.detail.len == 0) return error.InvalidState;
     }
     if (std.mem.eql(u8, st.state, "cancelled") and st.detail.len == 0) return error.InvalidState;
+    if (std.mem.eql(u8, st.state, "failed") and st.detail.len == 0) return error.InvalidState;
+    if (std.mem.eql(u8, st.state, "tool_failure")) {
+        if (st.detail.len == 0) return error.InvalidState;
+    }
+    if (std.mem.eql(u8, st.state, "truncated")) {
+        if (st.detail.len == 0) return error.InvalidState;
+        if (st.progress >= 100) return error.InvalidState;
+    }
     try requireExpiry(st.updated_at);
 }
 
@@ -955,6 +966,43 @@ test "validate: status fail-closed — blank stream never completed" {
     bad.state = "cancelled";
     bad.detail = "";
     try std.testing.expectError(error.InvalidState, validateStatus(bad));
+    // failed is a terminal state: requires evidence detail
+    bad = base;
+    bad.state = "failed";
+    bad.detail = "";
+    try std.testing.expectError(error.InvalidState, validateStatus(bad));
+    bad = base;
+    bad.state = "failed";
+    bad.detail = "connection reset by peer";
+    try validateStatus(bad);
+    // truncated is a terminal state: requires detail AND progress < 100
+    // (a stream truncated at 100% is a contradiction — never a silent
+    // downgrade of completed)
+    bad = base;
+    bad.state = "truncated";
+    bad.detail = "";
+    bad.progress = 42;
+    try std.testing.expectError(error.InvalidState, validateStatus(bad));
+    bad = base;
+    bad.state = "truncated";
+    bad.detail = "stream ended early";
+    bad.progress = 100;
+    try std.testing.expectError(error.InvalidState, validateStatus(bad));
+    bad = base;
+    bad.state = "truncated";
+    bad.detail = "stream ended early";
+    bad.progress = 42;
+    try validateStatus(bad);
+    // tool_failure is a terminal state: requires detail (which tool, why)
+    bad = base;
+    bad.state = "tool_failure";
+    bad.detail = "";
+    try std.testing.expectError(error.InvalidState, validateStatus(bad));
+    bad = base;
+    bad.state = "tool_failure";
+    bad.detail = "tool=web_search error=timeout";
+    bad.progress = 60;
+    try validateStatus(bad);
     // unknown state rejected
     bad = base;
     bad.state = "half-done";
@@ -1112,6 +1160,36 @@ test "request: status sign/verify" {
     var s2 = status;
     s2.signature = sig;
     try std.testing.expect(try verifyStatusSignature(s2, std.testing.allocator));
+}
+
+test "request: truncated/tool_failure status wire roundtrip" {
+    // New explicit terminal states must survive sign -> encode -> decode ->
+    // validate -> verify end to end (wire format covers them like any state).
+    var st = JobStatus{
+        .version = STATUS_VERSION,
+        .worker_key = secp.publicKeyFromSecret(testSk) catch unreachable,
+        .job_id = [_]u8{1} ** 32,
+        .state = try std.testing.allocator.dupe(u8, "truncated"),
+        .progress = 42,
+        .detail = try std.testing.allocator.dupe(u8, "stream ended early"),
+        .updated_at = 1900000000,
+        .signature = [_]u8{0} ** 64,
+    };
+    defer st.deinit(std.testing.allocator);
+    st.signature = try signStatus(st, std.testing.allocator, testSk);
+    const wire = try encodeStatus(std.testing.allocator, st);
+    defer std.testing.allocator.free(wire);
+    var decoded = try decodeStatus(std.testing.allocator, wire);
+    defer decoded.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("truncated", decoded.state);
+    try std.testing.expectEqual(@as(u32, 42), decoded.progress);
+    try std.testing.expect(try verifyStatusSignature(decoded, std.testing.allocator));
+
+    var tf = st;
+    tf.state = try std.testing.allocator.dupe(u8, "tool_failure");
+    tf.progress = 60;
+    defer std.testing.allocator.free(tf.state);
+    try validateStatus(tf); // tool_failure is an accepted explicit terminal state
 }
 
 test "request: grant sign/verify" {
