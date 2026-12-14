@@ -7,10 +7,16 @@
 //              matching the demo daemon.
 import type {
   AppState,
+  BillingSettings,
+  Caps,
   CreateTorrentResult,
   DiscoverResult,
   Route,
+  RunBackend,
+  RunJob,
   Settings,
+  Transfer,
+  Worker,
 } from "./types";
 
 export interface DaemonConfig {
@@ -219,6 +225,83 @@ export class DaemonClient {
       body: JSON.stringify({ path, trackers, comment }),
     });
     return this.json<CreateTorrentResult>(res);
+  }
+
+  // ── Fleet contract (docs/daemon-api.md §fleet-runs) ─────────────────────
+  // NOT yet served by the daemon: until the daemon side lands these throw
+  // `404 …` and the UI degrades to an honest "fleet not wired" state. The
+  // shapes below are the frozen contract the desktop screens bind to.
+
+  async listRuns(): Promise<RunJob[]> {
+    const res = await this.fetch("/api/runs");
+    const body = await this.json<{ runs: RunJob[] }>(res);
+    return body.runs ?? [];
+  }
+
+  async startRun(req: {
+    model: string;
+    revision?: string;
+    prompt: string;
+    backend: RunBackend;
+    /** Per-run price ceiling; omitted = use the billing setting. */
+    max_price?: number;
+  }): Promise<RunJob> {
+    const res = await this.fetch("/api/runs", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+    return this.json<RunJob>(res);
+  }
+
+  async getRun(id: string): Promise<RunJob> {
+    const res = await this.fetch(`/api/runs/${id}`);
+    return this.json<RunJob>(res);
+  }
+
+  async cancelRun(id: string): Promise<RunJob> {
+    const res = await this.fetch(`/api/runs/${id}/cancel`, { method: "POST" });
+    return this.json<RunJob>(res);
+  }
+
+  async listWorkers(): Promise<Worker[]> {
+    const res = await this.fetch("/api/workers");
+    const body = await this.json<{ workers: Worker[] }>(res);
+    return body.workers ?? [];
+  }
+
+  async getBilling(): Promise<BillingSettings> {
+    const res = await this.fetch("/api/billing");
+    return this.json<BillingSettings>(res);
+  }
+
+  async updateBilling(patch: Partial<BillingSettings>): Promise<BillingSettings> {
+    const res = await this.fetch("/api/billing", {
+      method: "POST",
+      body: JSON.stringify(patch),
+    });
+    return this.json<BillingSettings>(res);
+  }
+
+  async getCaps(): Promise<Caps> {
+    const res = await this.fetch("/api/caps");
+    return this.json<Caps>(res);
+  }
+
+  async updateCaps(patch: Partial<Caps>): Promise<Caps> {
+    const res = await this.fetch("/api/caps", {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    });
+    return this.json<Caps>(res);
+  }
+
+  /** Toggle seeding for an existing transfer (Library view seed switch). */
+  async setTransferSeed(id: string, on: boolean): Promise<Transfer> {
+    const res = await this.fetch(`/api/transfers/${id}/seed`, {
+      method: "POST",
+      body: JSON.stringify({ on }),
+    });
+    return this.json<Transfer>(res);
   }
 
   /**

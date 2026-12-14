@@ -309,6 +309,120 @@ up; a subscriber's track the embedded mirror's live phase.
 `Identity`: `{ npub: "<bech32|''>" }` — the nsec is **never** serialized.
 `Settings`: `{ route, socks, relays:[url], downloadDir, listenPort, maxActive, peerLimit, publishNip35 }`.
 
+## Fleet runs (contract — frozen, not yet served)
+
+The fleet endpoints below are the **frozen contract** the desktop Chat and
+Library screens bind to (`desktop/src/api/types.ts`, `desktop/src/api/client.ts`,
+`desktop/src/api/fleet.ts`). The daemon does not serve them yet: every one of
+them currently 404s, and the UI degrades to an honest "fleet not wired" state
+instead of faking runs. The engine behind them is CLI-complete today
+(`carl offer-sign`, `carl schedule`, `carl request-sign`, `carl run-gate`,
+`carl receipt-sign` — Stage 3 lines 42–48); daemon wiring maps those onto this
+HTTP surface. All responses are JSON; auth is the same `X-Carl-Token` header
+as the rest of this API.
+
+### `GET /api/runs` → `{ "runs": [RunJob] }`
+
+All runs, newest first. While any run is active the desktop polls this at
+2 Hz; idle it polls at 0.1 Hz.
+
+### `POST /api/runs` → `RunJob`
+
+```jsonc
+{
+  "model": "openai-community/gpt2",   // HF repo id, or a local lane model id
+  "revision": "607a30d7",             // optional; omitted = pinned latest at dispatch
+  "prompt": "...",
+  "backend": "local" | "remote",      // local lane vs signed-offer worker fleet
+  "max_price": 0.001                  // optional per-run override of the billing cap
+}
+```
+
+Dispatch rules (engine: `src/scheduler.zig`, `src/request.zig`): the run
+gates the model through the run gate (`src/rungate.zig` — trusted manifest +
+anchor + full-file SHA-256) before any worker sees it; a quoted price above
+the in-force cap (billing `max_per_run`, or `max_price`) is **rejected before
+dispatch** with a structured error, never silently downgraded; remote runs
+prefer the sticky worker for session continuity and fall back to any
+admissible worker when the sticky one is over capacity or offline (no silent
+model switch — the run fails explicitly instead).
+
+### `GET /api/runs/<id>` → `RunJob` · `POST /api/runs/<id>/cancel` → `RunJob`
+
+Cancel is cooperative: the worker stops at the next chunk boundary and the
+run lands in `cancelled` (never reported as `complete` with a blank stream —
+Stage 3 line 45).
+
+### `RunJob` shape
+
+```jsonc
+{
+  "id": "…",                  // job id bound to request commitment/profile/quote (request.zig)
+  "model": "…", "revision": "…",
+  "backend": "local" | "remote",
+  "state": "queued" | "verifying" | "waiting_for_seed" | "streaming"
+         | "complete" | "cancelled" | "truncated" | "tool_failure" | "failed",
+  "prompt": "…",
+  "output": "…",              // grows while streaming
+  "badges": [ { "kind": "catalog_anchored" | "file_verified"
+              | "worker_identity" | "replay_verified", "detail": "…" } ],
+  "receipt": RunReceipt | null,
+  "error": "…",               // set on cancelled/truncated/tool_failure/failed
+  "created_at": 0, "updated_at": 0
+}
+```
+
+The four badges are **independent** (`src/badges.zig`, Stage 3 line 46) — the
+UI renders each one separately and there is no aggregate "all verified" state
+anywhere.
+
+### `RunReceipt`
+
+```jsonc
+{
+  "billed": 0.00018, "currency": "btc",
+  "cap": 0.001,                       // the ceiling that was in force
+  "tokens_in": 42, "tokens_out": 142,
+  "price_per_token": 0.0000009,
+  "sig": "<hex>"                      // worker's signed receipt (receipt-sign)
+}
+```
+
+A receipt is produced for every run that billed; billing off ⇒ `receipt` is
+null. Receipts bind the exact model+offer (Stage 4 requirement — the shape is
+frozen now so the UI does not change when settlement lands).
+
+### `GET /api/workers` → `{ "workers": [Worker] }`
+
+```jsonc
+Worker = { "key": "<hex32>", "alias": "…", "online": true,
+           "models": ["<digest>", …], "price_per_token": 0, "currency": "btc",
+           "runs": 0 }
+```
+
+Workers advertise signed offers (`carl offer-sign` — worker key, v3 onion
+endpoint, run_profile_id, model digest, price, payout address, expiration);
+this endpoint mirrors the offer store.
+
+### `GET /api/billing` → `BillingSettings` · `POST /api/billing` → `BillingSettings`
+
+`BillingSettings = { "opt_in": false, "max_per_run": 0.001, "currency": "btc" }`.
+Billing is **opt-in**: fresh installs have `opt_in: false` and runs never
+bill. `POST` takes a partial patch; `max_per_run` is the hard per-run ceiling
+enforced at dispatch.
+
+### `GET /api/caps` → `Caps` · `PUT /api/caps` → `Caps`
+
+`Caps = { "disk_cap_bytes": n|null, "bandwidth_cap_bps": n|null,
+"disk_used_bytes": n, "disk_free_bytes": n }`. `null` / `0` = uncapped. The
+ceiling gates downloads and model-weight admission (run gate `--free-bytes`);
+the UI shows usage against the ceiling with a warning past 85%.
+
+### `POST /api/transfers/<id>/seed` → `Transfer`
+
+`{ "on": true|false }` — toggles seeding for an existing transfer (the
+Library per-item seed switch). Returns the updated `Transfer`.
+
 ## Not yet wired (follow-ups)
 
 These are part of the contract but return empty / derived values until later PRs:
@@ -333,3 +447,8 @@ These are part of the contract but return empty / derived values until later PRs
   contract; if a build from an in-between commit 404s on `/api/drives`, you
   caught the tree mid-landing. The CLI (`carl drive`, see `docs/drive.md`)
   is the stable interface.
+- **Fleet runs** — the endpoints under `## Fleet runs` 404 until the daemon
+  side lands; the desktop Chat/Library screens degrade to an honest "fleet not
+  wired" state (never fake runs). The engine is CLI-complete meanwhile:
+  `carl offer-sign` · `carl schedule` · `carl request-sign` · `carl run-gate`
+  · `carl receipt-sign` (Stage 3 lines 42–48).

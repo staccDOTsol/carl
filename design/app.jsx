@@ -14,6 +14,8 @@ const ACCENTS = {
 const NAV = [
   ["transfers", "Transfers", "transfers"],
   ["discover", "Discover", "discover"],
+  ["chat", "Chat", "chat"],
+  ["library", "Library", "library"],
   ["seeding", "Seeding", "seeding"],
   ["drive", "Drive", "folder"],
   ["settings", "Settings", "settings"],
@@ -92,6 +94,8 @@ function App() {
       <main className="main">
         {screen === "transfers" && <TransfersScreen openAdd={() => setShowAdd(true)} />}
         {screen === "discover" && <DiscoverScreen />}
+        {screen === "chat" && <ChatScreen />}
+        {screen === "library" && <LibraryScreen />}
         {screen === "seeding" && <SeedingScreen />}
         {screen === "drive" && <DriveScreen />}
         {screen === "settings" && <SettingsScreen />}

@@ -22,6 +22,8 @@ const ICONS: Record<string, string> = {
   folder: "M3 7h6l2 2h10v10H3z",
   pulse: "M3 12h4l2-6 4 12 2-6h6",
   trash: "M5 7h14M9 7V5h6v2M6 7l1 13h10l1-13",
+  chat: "M4 5h16v11H9l-5 4z",
+  library: "M4 5h4v14H4zM10 5h4v14h-4zM16.8 5.8l3.4 1-3.2 13.4-3.4-1z",
 };
 
 export function Icon({

@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { Sidebar, type Screen } from "./Sidebar";
 import { TransfersScreen } from "./screens/Transfers";
 import { DiscoverScreen } from "./screens/Discover";
+import { ChatScreen } from "./screens/Chat";
+import { LibraryScreen } from "./screens/Library";
 import { SeedingScreen } from "./screens/Seeding";
 import { DriveScreen } from "./screens/Drive";
 import { FollowingScreen } from "./screens/Following";
@@ -163,6 +165,8 @@ export function App() {
           <TransfersScreen openAdd={() => setShowAdd(true)} />
         )}
         {screen === "discover" && <DiscoverScreen />}
+        {screen === "chat" && <ChatScreen />}
+        {screen === "library" && <LibraryScreen />}
         {screen === "following" && <FollowingScreen />}
         {screen === "seeding" && <SeedingScreen />}
         {screen === "drive" && <DriveScreen />}

@@ -39,6 +39,8 @@ const ICONS = {
   key: "M15 7a3 3 0 1 1-3 3l-7 7v2h2l1-1h2v-2h2l1-1",
   folder: "M3 7h6l2 2h10v10H3z",
   pulse: "M3 12h4l2-6 4 12 2-6h6",
+  chat: "M4 5h16v11H9l-5 4z",
+  library: "M4 5h4v14H4zM10 5h4v14h-4zM16.8 5.8l3.4 1-3.2 13.4-3.4-1z",
 };
 function Icon({ name, size = 16, stroke = 1.7, style }) {
   const d = ICONS[name];

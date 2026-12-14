@@ -226,3 +226,91 @@ export const emptyState: AppState = {
     publishNip35: false,
   },
 };
+
+// ── Fleet run contract (docs/daemon-api.md §fleet-runs) ───────────────────
+// The daemon does not serve these endpoints yet — the UI treats a 404 as
+// "fleet not wired" and shows an honest empty state (house pattern: frozen
+// contract first, daemon wiring lands after, see the follow-ups list).
+
+export type RunState =
+  | "queued"
+  | "verifying"
+  | "waiting_for_seed"
+  | "streaming"
+  | "complete"
+  | "cancelled"
+  | "truncated"
+  | "tool_failure"
+  | "failed";
+
+export type RunBackend = "local" | "remote";
+
+/** The four independent evidence badges (src/badges.zig). */
+export type EvidenceBadgeKind =
+  | "catalog_anchored"
+  | "file_verified"
+  | "worker_identity"
+  | "replay_verified";
+
+export interface EvidenceBadge {
+  kind: EvidenceBadgeKind;
+  detail: string;
+}
+
+export interface RunReceipt {
+  /** Amount actually billed, in `currency` minor-unit-free float. */
+  billed: number;
+  currency: string;
+  /** The cap that was in force for this run. */
+  cap: number;
+  tokens_in: number;
+  tokens_out: number;
+  price_per_token: number;
+  /** Worker receipt signature (hex). */
+  sig: string;
+}
+
+export interface RunJob {
+  id: string;
+  /** HF repo id or local lane model id. */
+  model: string;
+  /** Exact pinned revision the run gate verified. */
+  revision: string;
+  backend: RunBackend;
+  state: RunState;
+  prompt: string;
+  /** Accumulated output; grows while `streaming`. */
+  output: string;
+  badges: EvidenceBadge[];
+  receipt: RunReceipt | null;
+  /** Set on failed / tool_failure / cancelled. */
+  error?: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface Worker {
+  /** Hex worker public key (prefix-shown in the UI). */
+  key: string;
+  alias: string;
+  online: boolean;
+  /** Model digests the worker currently offers. */
+  models: string[];
+  price_per_token: number;
+  currency: string;
+  runs: number;
+}
+
+export interface BillingSettings {
+  opt_in: boolean;
+  /** Hard ceiling per run; a quote above this is rejected pre-dispatch. */
+  max_per_run: number;
+  currency: string;
+}
+
+export interface Caps {
+  disk_cap_bytes: number | null;
+  bandwidth_cap_bps: number | null;
+  disk_used_bytes: number;
+  disk_free_bytes: number;
+}

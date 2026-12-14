@@ -6,6 +6,8 @@ import { useCarl } from "./api/store";
 export type Screen =
   | "transfers"
   | "discover"
+  | "chat"
+  | "library"
   | "following"
   | "seeding"
   | "drive"
@@ -14,6 +16,8 @@ export type Screen =
 const NAV: [Screen, string, string][] = [
   ["transfers", "Transfers", "transfers"],
   ["discover", "Discover", "discover"],
+  ["chat", "Chat", "chat"],
+  ["library", "Library", "library"],
   ["following", "Following", "pulse"],
   ["seeding", "Seeding", "seeding"],
   ["drive", "Drive", "folder"],
