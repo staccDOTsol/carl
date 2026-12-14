@@ -255,6 +255,10 @@ pub fn main(init: std.process.Init) !void {
         try cmdCancelSign(init.io, allocator, stdout, args[2..]);
     } else if (std.mem.eql(u8, command, "grant-sign")) {
         try cmdGrantSign(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "replay-sign")) {
+        try cmdReplaySign(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "replay-show")) {
+        try cmdReplayShow(init.io, allocator, stdout, args[2..]);
     } else if (std.mem.eql(u8, command, "request-show")) {
         try cmdRequestShow(init.io, allocator, stdout, args[2..]);
     } else {
@@ -4914,6 +4918,136 @@ fn cmdGrantSign(
     try reqWriteOut(io, out_path, wire);
     try stdout.print("wrote grant to {s}\n", .{out_path});
     try stdout.flush();
+}
+
+/// `carl replay-sign` — mint a signed replay record (verifier re-run
+/// evidence for the replay-verified badge). Self-signed: the verifier key
+/// IS the record's signer key (same convention as worker offers).
+fn cmdReplaySign(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    const job_id = reqRequireHex("job-id", parseFlag(extra_args, "--job-id"));
+    const profile_digest = reqRequireHex("profile-digest", parseFlag(extra_args, "--profile-digest"));
+    const model_digest = reqRequireHex("model-digest", parseFlag(extra_args, "--model-digest"));
+    const output_digest = reqRequireHex("output-digest", parseFlag(extra_args, "--output-digest"));
+    const output_length: u64 = blk: {
+        const s = parseFlag(extra_args, "--output-length") orelse {
+            log.err("replay-sign: --output-length required\n{s}", .{"usage: carl replay-sign --job-id HEX64 --profile-digest HEX64 --model-digest HEX64 --output-digest HEX64 --output-length N [--backend TOK] [--contract TOK] [--status ok|disputed|unavailable] [--at UNIX] [--sk HEX|--sk-file P] [--out replay.btr]"});
+            std.process.exit(1);
+        };
+        break :blk std.fmt.parseUnsigned(u64, s, 10) catch {
+            log.err("replay-sign: --output-length must be a number", .{});
+            std.process.exit(1);
+        };
+    };
+    const backend = parseFlag(extra_args, "--backend") orelse "cli";
+    const contract = parseFlag(extra_args, "--contract") orelse carl.badges.CONTRACT_DETERMINISTIC;
+    const status = parseFlag(extra_args, "--status") orelse "ok";
+    if (!carl.badges.isValidStatus(status)) {
+        log.err("replay-sign: --status must be ok|disputed|unavailable", .{});
+        std.process.exit(1);
+    }
+    const at: i64 = if (parseFlag(extra_args, "--at")) |s|
+        std.fmt.parseInt(i64, s, 10) catch {
+            log.err("replay-sign: --at must be an integer epoch", .{});
+            std.process.exit(1);
+        }
+    else
+        @intCast(std.Io.Clock.real.now(io).toSeconds());
+
+    const sk = reqParseSk(io, allocator, extra_args, "replay-sign");
+    var r = carl.badges.ReplayRecord{
+        .version = carl.badges.REPLAY_VERSION,
+        .verifier_key = [_]u8{0} ** 32, // filled below from sk
+        .job_id = job_id,
+        .profile_digest = profile_digest,
+        .model_digest = model_digest,
+        .output_digest = output_digest,
+        .output_length = output_length,
+        .backend_token = backend,
+        .comparison_contract = contract,
+        .status_token = status,
+        .replayed_at = at,
+        .signature = [_]u8{0} ** 64,
+    };
+    r.verifier_key = carl.secp.publicKeyFromSecret(sk) catch {
+        log.err("replay-sign: invalid verifier secret key", .{});
+        std.process.exit(1);
+    };
+    carl.badges.validateReplay(r) catch |err| {
+        log.err("replay-sign: invalid replay record: {}", .{err});
+        std.process.exit(1);
+    };
+    r.signature = try carl.badges.signReplay(r, allocator, sk);
+    const wire = try carl.badges.canonicalBytes(allocator, r);
+    defer allocator.free(wire);
+    const out_path = parseFlag(extra_args, "--out") orelse "replay.btr";
+    try reqWriteOut(io, out_path, wire);
+    try stdout.print("wrote replay record to {s} (verifier_key={s}, status={s})\n", .{ out_path, try reqHex32(r.verifier_key, allocator), status });
+    try stdout.flush();
+}
+
+/// `carl replay-show <replay.btr>` — decode + structural validation +
+/// signature verification; prints the record and its verifier key.
+/// rc 1 on any decode/validation/signature failure (fail closed).
+fn cmdReplayShow(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    if (extra_args.len < 1) {
+        log.err("usage: carl replay-show <replay.btr>", .{});
+        std.process.exit(1);
+    }
+    const path = extra_args[0];
+    const data = reqRead(io, allocator, path) catch |err| {
+        log.err("replay-show: cannot read '{s}': {}", .{ path, err });
+        std.process.exit(1);
+    };
+    defer allocator.free(data);
+    var r = carl.badges.decodeReplay(allocator, data) catch |err| {
+        log.err("replay-show: bad replay record: {}", .{err});
+        std.process.exit(1);
+    };
+    defer r.deinit(allocator);
+    const sig_ok = carl.badges.verifyReplaySignature(r, allocator) catch |err| {
+        log.err("replay-show: signature check failed: {}", .{err});
+        std.process.exit(1);
+    };
+    try stdout.print(
+        "replay record {s}\n" ++
+            "  version:   {d}\n" ++
+            "  verifier:  {s} (sig {s})\n" ++
+            "  job_id:    {s}\n" ++
+            "  profile:   {s}\n" ++
+            "  model:     {s}\n" ++
+            "  output:    {s} ({d} bytes)\n" ++
+            "  backend:   {s}\n" ++
+            "  contract:  {s}\n" ++
+            "  status:    {s}\n" ++
+            "  replayed:  {d}\n",
+        .{
+            path,
+            r.version,
+            try reqHex32(r.verifier_key, allocator),
+            if (sig_ok) "valid" else "INVALID",
+            try reqHex32(r.job_id, allocator),
+            try reqHex32(r.profile_digest, allocator),
+            try reqHex32(r.model_digest, allocator),
+            try reqHex32(r.output_digest, allocator),
+            r.output_length,
+            r.backend_token,
+            r.comparison_contract,
+            r.status_token,
+            r.replayed_at,
+        },
+    );
+    try stdout.flush();
+    if (!sig_ok) std.process.exit(1);
 }
 
 /// `carl request-show <file.btr>` -- decode + verify + print ANY lifecycle
