@@ -47,6 +47,7 @@ pub const offer = @import("offer.zig");
 pub const scheduler = @import("scheduler.zig");
 pub const request = @import("request.zig");
 pub const badges = @import("badges.zig");
+pub const p4i = @import("p4i.zig");
 
 test {
     _ = bencode;
@@ -97,5 +98,6 @@ test {
     _ = scheduler;
     _ = request;
     _ = badges;
+    _ = p4i;
     _ = @import("integration_test.zig");
 }

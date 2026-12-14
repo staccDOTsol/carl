@@ -166,6 +166,38 @@ pub fn verify(sig: Signature, msg: []const u8, pk: PublicKey) bool {
     return c.secp256k1_schnorrsig_verify(ctx_ptr, &sig, msg.ptr, msg.len, &xonly) == 1;
 }
 
+/// BIP-340 auxiliary randomness used when the caller wants deterministic
+/// signatures: every reference BIP-340 signer that takes an optional aux
+/// defaults it to 32 zero bytes, so signatures made with this constant are
+/// byte-identical across implementations (and pin cross-language vectors).
+pub const aux_zero: [32]u8 = [_]u8{0} ** 32;
+
+/// Sign an arbitrary-length message with BIP-340. p4i/v2 commit/reveal
+/// envelopes sign `tag || SHA256(body)` (48 bytes), which `sign` cannot
+/// express (fixed 32-byte message). Uses libsecp's sign_custom with the
+/// BIP-340 nonce function and the caller-supplied aux bytes.
+pub fn signMsg(sk: SecretKey, msg: []const u8, aux: [32]u8) Error!Signature {
+    const ctx_ptr = try getCtx();
+    var keypair: c.secp256k1_keypair = undefined;
+    if (c.secp256k1_keypair_create(ctx_ptr, &keypair, &sk) != 1) {
+        return error.InvalidSecretKey;
+    }
+    var ep = std.mem.zeroes(c.secp256k1_schnorrsig_extraparams);
+    // SECP256K1_SCHNORRSIG_EXTRAPARAMS_MAGIC = { 0xda, 0x6f, 0xb3, 0x8c };
+    ep.magic[0] = 0xda;
+    ep.magic[1] = 0x6f;
+    ep.magic[2] = 0xb3;
+    ep.magic[3] = 0x8c;
+    ep.noncefp = null; // NULL => secp256k1_nonce_function_bip340
+    var aux_copy: [32]u8 = aux; // ndata wants *anyopaque; param aux is const
+    ep.ndata = &aux_copy;
+    var sig: Signature = undefined;
+    if (c.secp256k1_schnorrsig_sign_custom(ctx_ptr, &sig, msg.ptr, msg.len, &keypair, &ep) != 1) {
+        return error.SigningFailed;
+    }
+    return sig;
+}
+
 // ---------------------------------------------------------------------------
 // Hex helpers (Nostr serializes everything as lowercase hex)
 // ---------------------------------------------------------------------------
@@ -339,4 +371,33 @@ test "fromHex rejects bad input" {
     var out: [4]u8 = undefined;
     try std.testing.expectError(error.InvalidHex, fromHex("xx", &out)); // wrong length
     try std.testing.expectError(error.InvalidHex, fromHex("ZZZZZZZZ", &out)); // bad chars
+}
+
+test "signMsg: 32-byte message matches sign() byte-for-byte (determinism)" {
+    var sk: SecretKey = undefined;
+    try fromHex("0000000000000000000000000000000000000000000000000000000000000003", &sk);
+    const msg: [32]u8 = .{0} ** 32;
+    const sig_a = try sign(sk, msg, aux_zero);
+    const sig_b = try signMsg(sk, &msg, aux_zero);
+    try std.testing.expectEqualSlices(u8, &sig_a, &sig_b);
+}
+
+test "signMsg: arbitrary-length (48-byte p4i envelope) message signs + verifies" {
+    var sk: SecretKey = undefined;
+    try fromHex("0000000000000000000000000000000000000000000000000000000000000003", &sk);
+    const pk = try publicKeyFromSecret(sk);
+    var msg: [48]u8 = undefined;
+    for (&msg, 0..) |*b, i| b.* = @truncate(i *% 7 +% 1);
+    const sig = try signMsg(sk, &msg, aux_zero);
+    try std.testing.expect(verify(sig, &msg, pk));
+    // non-zero aux must produce a different (still valid) signature
+    var aux2 = aux_zero;
+    aux2[31] = 1;
+    const sig2 = try signMsg(sk, &msg, aux2);
+    try std.testing.expect(!std.mem.eql(u8, &sig, &sig2));
+    try std.testing.expect(verify(sig2, &msg, pk));
+    // tampered message must not verify under either signature
+    msg[47] ^= 1;
+    try std.testing.expect(!verify(sig, &msg, pk));
+    try std.testing.expect(!verify(sig2, &msg, pk));
 }

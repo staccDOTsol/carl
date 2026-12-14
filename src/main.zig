@@ -261,6 +261,16 @@ pub fn main(init: std.process.Init) !void {
         try cmdReplayShow(init.io, allocator, stdout, args[2..]);
     } else if (std.mem.eql(u8, command, "request-show")) {
         try cmdRequestShow(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "p4i-commit-sign")) {
+        try cmdP4iCommitSign(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "p4i-reveal-sign")) {
+        try cmdP4iRevealSign(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "p4i-round")) {
+        try cmdP4iRound(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "p4i-round-verify")) {
+        try cmdP4iRoundVerify(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "p4i-verify")) {
+        try cmdP4iVerifyEnvelope(init.io, allocator, stdout, args[2..]);
     } else {
         log.err("unknown command: {s}", .{command});
         std.process.exit(1);
@@ -5199,6 +5209,321 @@ fn cmdRequestShow(
     }
     try stdout.flush();
     if (rc != 0) std.process.exit(rc);
+}
+
+// ---------------------------------------------------------------------------
+// P4I — Pay4VerifiableInference commit/reveal interop (Stage 3 line 47).
+// Worker-side signing (p4i-commit-sign / p4i-reveal-sign), verifier-side
+// round receipt minting + verification (p4i-round / p4i-round-verify), and
+// envelope verification (p4i-verify). Cross-language interop is pinned by
+// scripts/p4i_e2e.sh against scripts/p4i_ref.py (independent python impl).
+// ---------------------------------------------------------------------------
+
+fn p4iDie(comptime fmt: []const u8, args: anytype) noreturn {
+    log.err("p4i: " ++ fmt, args);
+    std.process.exit(1);
+}
+
+fn p4iHex32(flag: []const u8, s: ?[]const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    const v = s orelse p4iDie("--{s} required", .{flag});
+    if (v.len != 64 or !hexToArr(&out, v)) p4iDie("--{s} must be 64 lowercase hex chars", .{flag});
+    return out;
+}
+
+fn p4iHex64(flag: []const u8, s: ?[]const u8) [64]u8 {
+    var out: [64]u8 = undefined;
+    const v = s orelse p4iDie("--{s} required", .{flag});
+    if (v.len != 128) p4iDie("--{s} must be 128 lowercase hex chars", .{flag});
+    var i: usize = 0;
+    while (i + 1 < v.len) : (i += 2) {
+        const hi: u4 = switch (v[i]) {
+            '0'...'9' => @intCast(v[i] - '0'),
+            'a'...'f' => 10 + @as(u4, @intCast(v[i] - 'a')),
+            else => p4iDie("--{s} must be 128 lowercase hex chars", .{flag}),
+        };
+        const lo: u4 = switch (v[i + 1]) {
+            '0'...'9' => @intCast(v[i + 1] - '0'),
+            'a'...'f' => 10 + @as(u4, @intCast(v[i + 1] - 'a')),
+            else => p4iDie("--{s} must be 128 lowercase hex chars", .{flag}),
+        };
+        out[i / 2] = (@as(u8, hi) << 4) | @as(u8, lo);
+    }
+    return out;
+}
+
+fn p4iNum(flag: []const u8, s: ?[]const u8, default: ?u64) u64 {
+    const v = s orelse return default orelse p4iDie("--{s} required", .{flag});
+    return std.fmt.parseUnsigned(u64, v, 10) catch p4iDie("--{s} must be a decimal integer", .{flag});
+}
+
+fn p4iJsonStr(v: carl.json.Value, what: []const u8) []const u8 {
+    return v.asString() orelse p4iDie("{s} json missing string field", .{what});
+}
+
+fn p4iJsonHex32(v: carl.json.Value, what: []const u8, key: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    const s = p4iJsonStr(v.get(key) orelse p4iDie("{s} json missing field '{s}'", .{ what, key }), what);
+    if (s.len != 64 or !hexToArr(&out, s)) p4iDie("{s} json field '{s}' is not 64 lowercase hex", .{ what, key });
+    return out;
+}
+
+fn p4iJsonHex64(v: carl.json.Value, what: []const u8, key: []const u8) [64]u8 {
+    var out: [64]u8 = undefined;
+    const s = p4iJsonStr(v.get(key) orelse p4iDie("{s} json missing field '{s}'", .{ what, key }), what);
+    if (s.len != 128) p4iDie("{s} json field '{s}' is not 128 lowercase hex", .{ what, key });
+    var i: usize = 0;
+    while (i + 1 < s.len) : (i += 2) {
+        const hi: u4 = switch (s[i]) {
+            '0'...'9' => @intCast(s[i] - '0'),
+            'a'...'f' => 10 + @as(u4, @intCast(s[i] - 'a')),
+            else => p4iDie("{s} json field '{s}' is not 128 lowercase hex", .{ what, key }),
+        };
+        const lo: u4 = switch (s[i + 1]) {
+            '0'...'9' => @intCast(s[i + 1] - '0'),
+            'a'...'f' => 10 + @as(u4, @intCast(s[i + 1] - 'a')),
+            else => p4iDie("{s} json field '{s}' is not 128 lowercase hex", .{ what, key }),
+        };
+        out[i / 2] = (@as(u8, hi) << 4) | @as(u8, lo);
+    }
+    return out;
+}
+
+fn p4iJsonU64(v: carl.json.Value, what: []const u8, key: []const u8) u64 {
+    const t = v.get(key) orelse p4iDie("{s} json missing field '{s}'", .{ what, key });
+    const text = t.asNumberText() orelse p4iDie("{s} json field '{s}' is not an integer", .{ what, key });
+    return std.fmt.parseUnsigned(u64, text, 10) catch p4iDie("{s} json field '{s}' is not an integer", .{ what, key });
+}
+
+fn p4iReadJson(io: std.Io, allocator: std.mem.Allocator, path: []const u8, what: []const u8) carl.json.Value {
+    const data = reqRead(io, allocator, path) catch |err| p4iDie("cannot read {s} '{s}': {}", .{ what, path, err });
+    return carl.json.parse(allocator, data) catch p4iDie("{s} '{s}' is not valid JSON", .{ what, path });
+}
+
+/// `carl p4i-commit-sign` — worker-side signed commit envelope (p4i/v2).
+/// Computes salt = deriveSalt(job_id, pk, entropy) and commitment =
+/// SHA256("p4i/v2/commit|" || job_id || pk || salt || out_sha || lp_root),
+/// signs the canonical commit body with BIP-340 (aux = zeros), writes JSON.
+fn cmdP4iCommitSign(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    const sk = reqParseSk(io, allocator, extra_args, "p4i-commit-sign");
+    const pk = carl.secp.publicKeyFromSecret(sk) catch p4iDie("invalid --sk", .{});
+    const job_id = parseFlag(extra_args, "--job-id") orelse p4iDie("--job-id required", .{});
+    _ = carl.p4i.validateJobId(job_id) catch p4iDie("invalid --job-id", .{});
+    const out_sha = p4iHex32("output-sha256", parseFlag(extra_args, "--output-sha256"));
+    const lp_root = p4iHex32("logprob-root", parseFlag(extra_args, "--logprob-root"));
+    const bond = p4iNum("bond", parseFlag(extra_args, "--bond"), 1);
+    const height = p4iNum("height", parseFlag(extra_args, "--height"), 850000);
+
+    var salt: [32]u8 = undefined;
+    if (parseFlag(extra_args, "--salt")) |s| {
+        if (s.len != 64 or !hexToArr(&salt, s)) p4iDie("--salt must be 64 lowercase hex chars", .{});
+    } else {
+        var entropy: [32]u8 = undefined;
+        if (parseFlag(extra_args, "--entropy")) |s| {
+            if (s.len != 64 or !hexToArr(&entropy, s)) p4iDie("--entropy must be 64 lowercase hex chars", .{});
+        } else io.random(&entropy);
+        salt = carl.p4i.deriveSalt(job_id, pk, entropy) catch p4iDie("deriveSalt failed", .{});
+    }
+    const commitment = carl.p4i.computeCommitment(job_id, pk, salt, out_sha, lp_root) catch p4iDie("computeCommitment failed", .{});
+
+    const sc = carl.p4i.signCommitEnvelope(
+        sk,
+        .{ .job_id = job_id, .pubkey = pk, .commitment = commitment, .bond_sats = bond, .block_height = height },
+        allocator,
+        carl.secp.aux_zero,
+    ) catch p4iDie("commit signing failed", .{});
+    const wire = try carl.p4i.renderCommitEnvelope(allocator, sc, salt);
+    defer allocator.free(wire);
+    const out_path = parseFlag(extra_args, "--out") orelse "p4i-commit.json";
+    try reqWriteOut(io, out_path, wire);
+
+    var cm_buf: [64]u8 = undefined;
+    carl.p4i.bytesToHex(&commitment, &cm_buf);
+    var salt_buf: [64]u8 = undefined;
+    carl.p4i.bytesToHex(&salt, &salt_buf);
+    try stdout.print("job_id: {s}\n", .{job_id});
+    try stdout.print("commitment: {s}\n", .{&cm_buf});
+    try stdout.print("salt: {s}\n", .{&salt_buf});
+    try stdout.print("wrote {s}\n", .{out_path});
+    try stdout.flush();
+}
+
+/// `carl p4i-reveal-sign` — worker-side signed reveal envelope (p4i/v2).
+/// Reads the signed commit JSON (--commit-in) for job_id/pubkey/salt, takes
+/// the output material from flags, signs the canonical reveal body.
+fn cmdP4iRevealSign(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    const sk = reqParseSk(io, allocator, extra_args, "p4i-reveal-sign");
+    const pk = carl.secp.publicKeyFromSecret(sk) catch p4iDie("invalid --sk", .{});
+    const commit_path = parseFlag(extra_args, "--commit-in") orelse p4iDie("--commit-in required", .{});
+    const cv = p4iReadJson(io, allocator, commit_path, "commit");
+    const job_id = p4iJsonStr(cv.get("job_id") orelse p4iDie("commit json missing job_id", .{}), "commit");
+    const commit_pk = p4iJsonHex32(cv, "commit", "pubkey");
+    if (!std.mem.eql(u8, &commit_pk, &pk)) p4iDie("commit pubkey does not match --sk (wrong worker key?)", .{});
+    const salt = p4iJsonHex32(cv, "commit", "salt");
+    const out_sha = p4iHex32("output-sha256", parseFlag(extra_args, "--output-sha256"));
+    const lp_root = p4iHex32("logprob-root", parseFlag(extra_args, "--logprob-root"));
+    const height = p4iNum("height", parseFlag(extra_args, "--height"), 850010);
+
+    const sr = carl.p4i.signRevealEnvelope(
+        sk,
+        .{ .job_id = job_id, .pubkey = pk, .salt = salt, .output_sha256 = out_sha, .logprob_root = lp_root, .block_height = height },
+        allocator,
+        carl.secp.aux_zero,
+    ) catch p4iDie("reveal signing failed", .{});
+    const wire = try carl.p4i.renderRevealEnvelope(allocator, sr);
+    defer allocator.free(wire);
+    const out_path = parseFlag(extra_args, "--out") orelse "p4i-reveal.json";
+    try reqWriteOut(io, out_path, wire);
+
+    var out_buf: [64]u8 = undefined;
+    carl.p4i.bytesToHex(&out_sha, &out_buf);
+    try stdout.print("job_id: {s}\n", .{job_id});
+    try stdout.print("output_sha256: {s}\n", .{&out_buf});
+    try stdout.print("wrote {s}\n", .{out_path});
+    try stdout.flush();
+}
+
+/// `carl p4i-round` — verifier-side round receipt. Reads a signed commit and
+/// reveal envelope (possibly produced by DIFFERENT implementations), evaluates
+/// both (signatures + commitment binding), mints the signed round record
+/// (receipt_sha256 over the canonical body), self-verifies, writes JSON.
+/// The verifier never sees worker secret keys.
+fn cmdP4iRound(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    const commit_path = parseFlag(extra_args, "--commit-in") orelse p4iDie("--commit-in required", .{});
+    const reveal_path = parseFlag(extra_args, "--reveal-in") orelse p4iDie("--reveal-in required", .{});
+    const model = parseFlag(extra_args, "--model") orelse p4iDie("--model required", .{});
+    const output_len = p4iNum("output-length", parseFlag(extra_args, "--output-length"), null);
+    const lp_count = p4iNum("logprob-count", parseFlag(extra_args, "--logprob-count"), null);
+
+    const commit_text = reqRead(io, allocator, commit_path) catch |err| p4iDie("cannot read '{s}': {}", .{ commit_path, err });
+    const reveal_text = reqRead(io, allocator, reveal_path) catch |err| p4iDie("cannot read '{s}': {}", .{ reveal_path, err });
+    const cv = carl.json.parse(allocator, commit_text) catch p4iDie("commit '{s}' is not valid JSON", .{commit_path});
+    const rv = carl.json.parse(allocator, reveal_text) catch p4iDie("reveal '{s}' is not valid JSON", .{reveal_path});
+
+    const job_id = p4iJsonStr(cv.get("job_id") orelse p4iDie("commit json missing job_id", .{}), "commit");
+    const r_job_id = p4iJsonStr(rv.get("job_id") orelse p4iDie("reveal json missing job_id", .{}), "reveal");
+    if (!std.mem.eql(u8, job_id, r_job_id)) p4iDie("commit/reveal job_id mismatch ({s} vs {s})", .{ job_id, r_job_id });
+    const worker_pk = p4iJsonHex32(cv, "commit", "pubkey");
+    const r_pk = p4iJsonHex32(rv, "reveal", "pubkey");
+    if (!std.mem.eql(u8, &worker_pk, &r_pk)) p4iDie("commit/reveal pubkey mismatch (different workers)", .{});
+    const commitment = p4iJsonHex32(cv, "commit", "commitment");
+    const bond_sats = p4iJsonU64(cv, "commit", "bond_sats");
+    const commit_height = p4iJsonU64(cv, "commit", "block_height");
+    const commit_sig = p4iJsonHex64(cv, "commit", "signature");
+    const salt = p4iJsonHex32(rv, "reveal", "salt");
+    const out_sha = p4iJsonHex32(rv, "reveal", "output_sha256");
+    const lp_root = p4iJsonHex32(rv, "reveal", "logprob_root");
+    const reveal_height = p4iJsonU64(rv, "reveal", "block_height");
+    const reveal_sig = p4iJsonHex64(rv, "reveal", "signature");
+
+    // Evaluate in the SAME order verifyRoundRecord uses (commitment binding
+    // first, then envelope signatures) so the mint-time verdict and the
+    // verify-time verdict can never disagree on a double failure.
+    var verdict: carl.p4i.RoundVerdict = .matched;
+    const opens = carl.p4i.checkRevealOpensCommitment(job_id, worker_pk, commitment, salt, out_sha, lp_root) catch p4iDie("commitment recompute failed", .{});
+    if (!opens) {
+        verdict = .commitment_mismatch;
+    } else {
+        const vc = carl.p4i.verifyCommitEnvelope(allocator, commit_text);
+        if (vc.reason != .ok) {
+            verdict = if (vc.reason == .bad_signature) .bad_commit_signature else .malformed;
+        } else {
+            const vr = carl.p4i.verifyRevealEnvelope(allocator, reveal_text);
+            if (vr.reason != .ok) {
+                verdict = if (vr.reason == .bad_signature) .bad_reveal_signature else .malformed;
+            }
+        }
+    }
+
+    const rec: carl.p4i.RoundRecord = .{
+        .protocol = carl.p4i.protocol_version,
+        .job_id = job_id,
+        .model = model,
+        .worker_pk = worker_pk,
+        .commitment = commitment,
+        .salt = salt,
+        .output_sha256 = out_sha,
+        .logprob_root = lp_root,
+        .output_len = output_len,
+        .logprob_count = lp_count,
+        .bond_sats = bond_sats,
+        .commit_height = commit_height,
+        .reveal_height = reveal_height,
+        .commit_sig = commit_sig,
+        .reveal_sig = reveal_sig,
+        .verdict = @tagName(verdict),
+        .receipt_sha256 = [_]u8{0} ** 32,
+    };
+    const wire = try carl.p4i.renderRoundRecord(allocator, rec);
+    defer allocator.free(wire);
+
+    // Self-check: the minted record must re-verify to the same verdict.
+    const recheck = carl.p4i.verifyRoundRecord(allocator, wire);
+    if (recheck != verdict) p4iDie("internal inconsistency: minted verdict {s} but re-verify says {s}", .{ @tagName(verdict), @tagName(recheck) });
+
+    const out_path = parseFlag(extra_args, "--out") orelse "p4i-round.json";
+    try reqWriteOut(io, out_path, wire);
+    try stdout.print("verdict: {s}\n", .{@tagName(verdict)});
+    try stdout.print("badge: {s}\n", .{if (carl.p4i.earnsReplayBadge(verdict)) "earned" else "none"});
+    try stdout.print("wrote {s}\n", .{out_path});
+    try stdout.flush();
+    if (verdict != .matched) std.process.exit(3);
+}
+
+/// `carl p4i-round-verify` — verify a minted round record: envelope
+/// signatures, commitment binding, receipt hash. rc0 matched, rc3 anything
+/// else (fail-closed, distinct verdicts never collapse).
+fn cmdP4iRoundVerify(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    const in_path = parseFlag(extra_args, "--in") orelse p4iDie("--in required", .{});
+    const data = reqRead(io, allocator, in_path) catch |err| p4iDie("cannot read '{s}': {}", .{ in_path, err });
+    const verdict = carl.p4i.verifyRoundRecord(allocator, data);
+    try stdout.print("verdict: {s}\n", .{@tagName(verdict)});
+    try stdout.print("badge: {s}\n", .{if (carl.p4i.earnsReplayBadge(verdict)) "earned" else "none"});
+    try stdout.flush();
+    if (verdict != .matched) std.process.exit(3);
+}
+
+/// `carl p4i-verify` — verify one signed commit/reveal envelope JSON
+/// (op auto-detected). rc0 ok, rc1 bad_signature/malformed/op/version mismatch.
+fn cmdP4iVerifyEnvelope(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    const in_path = parseFlag(extra_args, "--in") orelse p4iDie("--in required", .{});
+    const data = reqRead(io, allocator, in_path) catch |err| p4iDie("cannot read '{s}': {}", .{ in_path, err });
+    const v = carl.json.parse(allocator, data) catch p4iDie("'{s}' is not valid JSON", .{in_path});
+    const op = p4iJsonStr(v.get("op") orelse p4iDie("envelope json missing op", .{}), "envelope");
+    const outcome = if (std.mem.eql(u8, op, "commit"))
+        carl.p4i.verifyCommitEnvelope(allocator, data)
+    else if (std.mem.eql(u8, op, "reveal"))
+        carl.p4i.verifyRevealEnvelope(allocator, data)
+    else
+        p4iDie("envelope op must be commit|reveal (got '{s}')", .{op});
+    try stdout.print("op: {s}\nresult: {s}\n", .{ op, @tagName(outcome.reason) });
+    try stdout.flush();
+    if (outcome.reason != .ok) std.process.exit(1);
 }
 
 test {
