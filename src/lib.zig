@@ -45,6 +45,7 @@ pub const anchor = @import("anchor.zig");
 pub const rungate = @import("rungate.zig");
 pub const offer = @import("offer.zig");
 pub const scheduler = @import("scheduler.zig");
+pub const request = @import("request.zig");
 
 test {
     _ = bencode;
@@ -93,5 +94,6 @@ test {
     _ = rungate;
     _ = offer;
     _ = scheduler;
+    _ = request;
     _ = @import("integration_test.zig");
 }

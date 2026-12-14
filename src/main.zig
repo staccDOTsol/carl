@@ -241,6 +241,22 @@ pub fn main(init: std.process.Init) !void {
         try cmdOfferLiveness(init.io, allocator, stdout, args[2..]);
     } else if (std.mem.eql(u8, command, "schedule")) {
         try cmdSchedule(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "request-sign")) {
+        try cmdRequestSign(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "quote-sign")) {
+        try cmdQuoteSign(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "caps-sign")) {
+        try cmdCapsSign(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "job-status-sign")) {
+        try cmdJobStatusSign(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "receipt-sign")) {
+        try cmdReceiptSign(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "cancel-sign")) {
+        try cmdCancelSign(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "grant-sign")) {
+        try cmdGrantSign(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "request-show")) {
+        try cmdRequestShow(init.io, allocator, stdout, args[2..]);
     } else {
         log.err("unknown command: {s}", .{command});
         std.process.exit(1);
@@ -4392,6 +4408,663 @@ fn hexToArrUnused() void {}
 fn parseUnsignedFlag(extra_args: []const [:0]const u8, flag: []const u8, default: u32) u32 {
     const s = parseFlag(extra_args, flag) orelse return default;
     return std.fmt.parseUnsigned(u32, s, 10) catch default;
+}
+
+// -------------------------------------------------------------------------
+// `carl request-sign` / `quote-sign` / `caps-sign` / `job-status-sign` /
+// `receipt-sign` / `cancel-sign` / `grant-sign` / `request-show` -- signed
+// request lifecycle (spec S4 "Request"): OpenAI-style request with salted
+// prompt commitment (the raw prompt never hits the wire -- only
+// SHA256(salt || body_digest)), worker capability discovery, price quotes,
+// job status, receipts, explicit cancels, verifier grants, and inspection.
+// Every record is BIP-340 self-signed and domain-separated; decoders
+// validate fail-closed (tampered bytes fail, blank-stream "completed" fails).
+// -------------------------------------------------------------------------
+
+fn reqRequireHex(flag_name: []const u8, s: ?[]const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    const v = s orelse {
+        log.err("request: --{s} required (64 hex chars)", .{flag_name});
+        std.process.exit(1);
+    };
+    if (!hexToArr(&out, v)) {
+        log.err("request: --{s} must be 64 lowercase hex chars", .{flag_name});
+        std.process.exit(1);
+    }
+    return out;
+}
+
+fn reqParseSk(io: std.Io, allocator: std.mem.Allocator, extra_args: []const [:0]const u8, what: []const u8) carl.secp.SecretKey {
+    if (parseFlag(extra_args, "--sk")) |sk_hex| {
+        var key: carl.secp.SecretKey = undefined;
+        if (sk_hex.len != 64 or !hexToArr(&key, sk_hex)) {
+            log.err("request: {s}: --sk must be 64 lowercase hex chars", .{what});
+            std.process.exit(1);
+        }
+        return key;
+    }
+    if (parseFlag(extra_args, "--sk-file")) |sk_path| {
+        return parseMirrorSk(io, allocator, sk_path) catch {
+            log.err("request: {s}: cannot read --sk-file '{s}'", .{ what, sk_path });
+            std.process.exit(1);
+        };
+    }
+    log.err("request: {s}: need --sk <64hex> or --sk-file <path>", .{what});
+    std.process.exit(1);
+}
+
+fn reqWriteOut(io: std.Io, out_path: []const u8, wire: []const u8) !void {
+    var file = try std.Io.Dir.cwd().createFile(io, out_path, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, wire);
+}
+
+fn reqRead(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 20));
+}
+
+fn reqHex32(x: [32]u8, allocator: std.mem.Allocator) ![]u8 {
+    var hex: [64]u8 = undefined;
+    carl.secp.toHex(&x, &hex);
+    return allocator.dupe(u8, &hex);
+}
+
+/// `carl request-sign` -- client-side request record. The message text is
+/// hashed into body_digest; the caller-supplied 32-byte SALT is mixed in
+/// before the commitment hash so the public commitment is high-entropy and
+/// unguessable even for short prompts. The raw message never leaves.
+fn cmdRequestSign(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    const message = parseFlag(extra_args, "--message") orelse {
+        log.err("request-sign: --message required", .{});
+        std.process.exit(1);
+    };
+    const salt = reqRequireHex("salt", parseFlag(extra_args, "--salt"));
+    const worker_key = reqRequireHex("worker-key", parseFlag(extra_args, "--worker-key"));
+    const model_digest = reqRequireHex("model-digest", parseFlag(extra_args, "--model-digest"));
+    var run_profile_id: [32]u8 = [_]u8{0} ** 32; // zero = not pinned
+    if (parseFlag(extra_args, "--run-profile-id")) |rp| {
+        run_profile_id = reqRequireHex("run-profile-id", rp);
+    }
+    const deadline_epoch: i64 = blk: {
+        const sv = parseFlag(extra_args, "--deadline-at") orelse {
+            log.err("request-sign: --deadline-at <epoch> required", .{});
+            std.process.exit(1);
+        };
+        break :blk std.fmt.parseInt(i64, sv, 10) catch {
+            log.err("request-sign: --deadline-at must be an integer epoch", .{});
+            std.process.exit(1);
+        };
+    };
+    const verification_profile = parseFlag(extra_args, "--verification-profile") orelse "standard";
+    const temperature = std.fmt.parseFloat(f64, parseFlag(extra_args, "--temperature") orelse "0.7") catch {
+        log.err("request-sign: --temperature must be a number", .{});
+        std.process.exit(1);
+    };
+    const max_tokens = std.fmt.parseUnsigned(u32, parseFlag(extra_args, "--max-tokens") orelse "512", 10) catch {
+        log.err("request-sign: --max-tokens must be a number", .{});
+        std.process.exit(1);
+    };
+    const stream = parseFlag(extra_args, "--stream") != null;
+    const tool_args = try parseFlagAll(extra_args, "--tool", allocator);
+    defer allocator.free(tool_args);
+    var tools: std.ArrayList([]const u8) = .empty;
+    defer tools.deinit(allocator);
+    for (tool_args) |t| {
+        var dup = false;
+        for (tools.items) |e| {
+            if (std.mem.eql(u8, e, t)) dup = true;
+        }
+        if (!dup) try tools.append(allocator, t);
+    }
+    const sk = reqParseSk(io, allocator, extra_args, "request-sign");
+    const request_key = carl.secp.publicKeyFromSecret(sk) catch {
+        log.err("request-sign: invalid client secret key", .{});
+        std.process.exit(1);
+    };
+    const messages = try allocator.dupe(u8, message);
+    var messages_arr = [_][]const u8{messages};
+    const body = carl.request.RequestBody{
+        .messages = &messages_arr,
+        .tools = tools.items,
+        .temperature = temperature,
+        .max_tokens = max_tokens,
+        .stream = stream,
+    };
+    const body_digest = try carl.request.bodyDigest(body, allocator);
+    var req = carl.request.Request{
+        .version = carl.request.REQUEST_VERSION,
+        .request_key = request_key,
+        .worker_key = worker_key,
+        .run_profile_id = run_profile_id,
+        .model_digest = model_digest,
+        .salt = salt,
+        .body_digest = body_digest,
+        .prompt_commitment = carl.request.promptCommitment(salt, body_digest),
+        .verification_profile = verification_profile,
+        .deadline_epoch = deadline_epoch,
+        .signature = [_]u8{0} ** 64,
+    };
+    carl.request.validateRequest(req) catch |err| {
+        log.err("request-sign: invalid request: {}", .{err});
+        std.process.exit(1);
+    };
+    req.signature = try carl.request.signRequest(req, allocator, sk);
+    const wire = try carl.request.encodeRequest(allocator, req);
+    defer allocator.free(wire);
+    const out_path = parseFlag(extra_args, "--out") orelse "request.btr";
+    try reqWriteOut(io, out_path, wire);
+    const rid = try carl.request.requestId(req, allocator);
+    const rid_hex = try reqHex32(rid, allocator);
+    defer allocator.free(rid_hex);
+    const pc_hex = try reqHex32(req.prompt_commitment, allocator);
+    defer allocator.free(pc_hex);
+    const bd_hex = try reqHex32(body_digest, allocator);
+    defer allocator.free(bd_hex);
+    try stdout.print("wrote request to {s} ({d} bytes)\n", .{ out_path, wire.len });
+    try stdout.print("request_id:       {s}\n", .{rid_hex});
+    try stdout.print("body_digest:      {s}\n", .{bd_hex});
+    try stdout.print("prompt_commitment:{s}\n", .{pc_hex});
+    try stdout.flush();
+}
+
+/// `carl quote-sign` -- worker-side price quote bound to one request.
+/// job_id = SHA256(request_id || quote_id) binds every downstream record.
+fn cmdQuoteSign(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    const req_path = parseFlag(extra_args, "--request") orelse {
+        log.err("quote-sign: --request <request.btr> required", .{});
+        std.process.exit(1);
+    };
+    const data = reqRead(io, allocator, req_path) catch |err| {
+        log.err("quote-sign: cannot read '{s}': {}", .{ req_path, err });
+        std.process.exit(1);
+    };
+    defer allocator.free(data);
+    var req = carl.request.decodeRequest(allocator, data) catch |err| {
+        log.err("quote-sign: '{s}' is not a valid request: {}", .{ req_path, err });
+        std.process.exit(1);
+    };
+    defer req.deinit(allocator);
+    if (!try carl.request.verifyRequestSignature(req, allocator)) {
+        log.err("quote-sign: '{s}' has a bad request signature", .{req_path});
+        std.process.exit(1);
+    }
+    const request_id = try carl.request.requestId(req, allocator);
+    const price = std.fmt.parseUnsigned(u64, parseFlag(extra_args, "--price") orelse {
+        log.err("quote-sign: --price required", .{});
+        std.process.exit(1);
+    }, 10) catch {
+        log.err("quote-sign: --price must be a number", .{});
+        std.process.exit(1);
+    };
+    const currency = parseFlag(extra_args, "--currency") orelse "free";
+    const payout = parseFlag(extra_args, "--payout") orelse "none";
+    const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+    const expires_at: i64 = blk: {
+        if (parseFlag(extra_args, "--expires-at")) |sv| {
+            break :blk std.fmt.parseInt(i64, sv, 10) catch {
+                log.err("quote-sign: --expires-at must be an integer epoch", .{});
+                std.process.exit(1);
+            };
+        }
+        const days = std.fmt.parseUnsigned(u32, parseFlag(extra_args, "--expires-in-days") orelse "1", 10) catch {
+            log.err("quote-sign: --expires-in-days must be a number", .{});
+            std.process.exit(1);
+        };
+        break :blk now + @as(i64, @intCast(days)) * 86_400;
+    };
+    const sk = reqParseSk(io, allocator, extra_args, "quote-sign");
+    const worker_key = carl.secp.publicKeyFromSecret(sk) catch {
+        log.err("quote-sign: invalid worker secret key", .{});
+        std.process.exit(1);
+    };
+    if (!std.mem.eql(u8, &worker_key, &req.worker_key)) {
+        log.err("quote-sign: signing key does not match the request worker_key", .{});
+        std.process.exit(1);
+    }
+    var q = carl.request.Quote{
+        .version = carl.request.QUOTE_VERSION,
+        .worker_key = worker_key,
+        .request_id = request_id,
+        .price = price,
+        .currency = currency,
+        .payout_address = payout,
+        .expires_at = expires_at,
+        .signature = [_]u8{0} ** 64,
+    };
+    carl.request.validateQuote(q) catch |err| {
+        log.err("quote-sign: invalid quote: {}", .{err});
+        std.process.exit(1);
+    };
+    q.signature = try carl.request.signQuote(q, allocator, sk);
+    const wire = try carl.request.encodeQuote(allocator, q);
+    defer allocator.free(wire);
+    const out_path = parseFlag(extra_args, "--out") orelse "quote.btr";
+    try reqWriteOut(io, out_path, wire);
+    const qid = try carl.request.quoteId(q, allocator);
+    const qid_hex = try reqHex32(qid, allocator);
+    defer allocator.free(qid_hex);
+    const job_id = carl.request.jobId(request_id, qid);
+    const job_hex = try reqHex32(job_id, allocator);
+    defer allocator.free(job_hex);
+    try stdout.print("wrote quote to {s} ({d} bytes)\n", .{ out_path, wire.len });
+    try stdout.print("quote_id: {s}\n", .{qid_hex});
+    try stdout.print("job_id:   {s}\n", .{job_hex});
+    try stdout.flush();
+}
+
+/// `carl caps-sign` -- worker capability discovery record.
+fn cmdCapsSign(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    const endpoint = parseFlag(extra_args, "--endpoint") orelse {
+        log.err("caps-sign: --endpoint <v3.onion[:port]> required", .{});
+        std.process.exit(1);
+    };
+    if (!carl.onion.isValidV3Endpoint(endpoint)) {
+        log.err("caps-sign: '{s}' is not a valid v3 onion endpoint", .{endpoint});
+        std.process.exit(1);
+    }
+    const run_profile_id = reqRequireHex("run-profile-id", parseFlag(extra_args, "--run-profile-id"));
+    const model_digest = reqRequireHex("model-digest", parseFlag(extra_args, "--model-digest"));
+    const tool_args = try parseFlagAll(extra_args, "--tool", allocator);
+    defer allocator.free(tool_args);
+    var tools: std.ArrayList([]const u8) = .empty;
+    defer tools.deinit(allocator);
+    for (tool_args) |t| {
+        var dup = false;
+        for (tools.items) |e| {
+            if (std.mem.eql(u8, e, t)) dup = true;
+        }
+        if (!dup) try tools.append(allocator, t);
+    }
+    const context_limit = std.fmt.parseUnsigned(u64, parseFlag(extra_args, "--context-limit") orelse {
+        log.err("caps-sign: --context-limit required", .{});
+        std.process.exit(1);
+    }, 10) catch {
+        log.err("caps-sign: --context-limit must be a number", .{});
+        std.process.exit(1);
+    };
+    const concurrency = std.fmt.parseUnsigned(u64, parseFlag(extra_args, "--concurrency") orelse "1", 10) catch {
+        log.err("caps-sign: --concurrency must be a number", .{});
+        std.process.exit(1);
+    };
+    const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+    const days = std.fmt.parseUnsigned(u32, parseFlag(extra_args, "--expires-in-days") orelse "7", 10) catch {
+        log.err("caps-sign: --expires-in-days must be a number", .{});
+        std.process.exit(1);
+    };
+    const sk = reqParseSk(io, allocator, extra_args, "caps-sign");
+    const worker_key = carl.secp.publicKeyFromSecret(sk) catch {
+        log.err("caps-sign: invalid worker secret key", .{});
+        std.process.exit(1);
+    };
+    var c = carl.request.Caps{
+        .version = carl.request.CAPS_VERSION,
+        .worker_key = worker_key,
+        .endpoint = endpoint,
+        .run_profile_id = run_profile_id,
+        .model_digest = model_digest,
+        .tools = try tools.toOwnedSlice(allocator),
+        .context_limit = context_limit,
+        .concurrency = concurrency,
+        .expires_at = now + @as(i64, @intCast(days)) * 86_400,
+        .signature = [_]u8{0} ** 64,
+    };
+    carl.request.validateCaps(c) catch |err| {
+        log.err("caps-sign: invalid caps: {}", .{err});
+        std.process.exit(1);
+    };
+    c.signature = try carl.request.signCaps(c, allocator, sk);
+    const wire = try carl.request.encodeCaps(allocator, c);
+    defer allocator.free(wire);
+    const out_path = parseFlag(extra_args, "--out") orelse "caps.btr";
+    try reqWriteOut(io, out_path, wire);
+    const wk_hex = try keyHex(c.worker_key, allocator);
+    defer allocator.free(wk_hex);
+    try stdout.print("wrote caps to {s} ({d} bytes)\n", .{ out_path, wire.len });
+    try stdout.print("worker_key: {s}\n", .{wk_hex});
+    try stdout.print("endpoint:   {s}\n", .{c.endpoint});
+    try stdout.flush();
+}
+
+/// `carl job-status-sign` -- worker-side job status update.
+fn cmdJobStatusSign(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    const job_id = reqRequireHex("job-id", parseFlag(extra_args, "--job-id"));
+    const state = parseFlag(extra_args, "--state") orelse "queued";
+    const progress = std.fmt.parseUnsigned(u8, parseFlag(extra_args, "--progress") orelse "0", 10) catch {
+        log.err("job-status-sign: --progress must be a number", .{});
+        std.process.exit(1);
+    };
+    const detail = parseFlag(extra_args, "--detail") orelse "";
+    const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+    const sk = reqParseSk(io, allocator, extra_args, "job-status-sign");
+    const worker_key = carl.secp.publicKeyFromSecret(sk) catch {
+        log.err("job-status-sign: invalid worker secret key", .{});
+        std.process.exit(1);
+    };
+    var st = carl.request.JobStatus{
+        .version = carl.request.STATUS_VERSION,
+        .worker_key = worker_key,
+        .job_id = job_id,
+        .state = state,
+        .progress = progress,
+        .detail = try allocator.dupe(u8, detail),
+        .updated_at = now,
+        .signature = [_]u8{0} ** 64,
+    };
+    carl.request.validateStatus(st) catch |err| {
+        log.err("job-status-sign: invalid status ({s}): {}", .{ state, err });
+        std.process.exit(1);
+    };
+    st.signature = try carl.request.signStatus(st, allocator, sk);
+    const wire = try carl.request.encodeStatus(allocator, st);
+    defer allocator.free(wire);
+    const out_path = parseFlag(extra_args, "--out") orelse "status.btr";
+    try reqWriteOut(io, out_path, wire);
+    try stdout.print("wrote status to {s} (state={s} progress={d})\n", .{ out_path, state, progress });
+    try stdout.flush();
+}
+
+/// `carl receipt-sign` -- worker-side completion receipt with output digest.
+fn cmdReceiptSign(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    const job_id = reqRequireHex("job-id", parseFlag(extra_args, "--job-id"));
+    const output_digest = reqRequireHex("output-digest", parseFlag(extra_args, "--output-digest"));
+    const output_length = std.fmt.parseUnsigned(u64, parseFlag(extra_args, "--output-length") orelse {
+        log.err("receipt-sign: --output-length required", .{});
+        std.process.exit(1);
+    }, 10) catch {
+        log.err("receipt-sign: --output-length must be a number", .{});
+        std.process.exit(1);
+    };
+    const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+    const sk = reqParseSk(io, allocator, extra_args, "receipt-sign");
+    const worker_key = carl.secp.publicKeyFromSecret(sk) catch {
+        log.err("receipt-sign: invalid worker secret key", .{});
+        std.process.exit(1);
+    };
+    var r = carl.request.Receipt{
+        .version = carl.request.RECEIPT_VERSION,
+        .worker_key = worker_key,
+        .job_id = job_id,
+        .output_digest = output_digest,
+        .output_length = output_length,
+        .completed_at = now,
+        .signature = [_]u8{0} ** 64,
+    };
+    carl.request.validateReceipt(r) catch |err| {
+        log.err("receipt-sign: invalid receipt: {}", .{err});
+        std.process.exit(1);
+    };
+    r.signature = try carl.request.signReceipt(r, allocator, sk);
+    const wire = try carl.request.encodeReceipt(allocator, r);
+    defer allocator.free(wire);
+    const out_path = parseFlag(extra_args, "--out") orelse "receipt.btr";
+    try reqWriteOut(io, out_path, wire);
+    const rh = try reqHex32(r.output_digest, allocator);
+    defer allocator.free(rh);
+    try stdout.print("wrote receipt to {s}\n", .{out_path});
+    try stdout.print("output_digest: {s}\n", .{rh});
+    try stdout.flush();
+}
+
+/// `carl cancel-sign` -- explicit terminal cancellation.
+fn cmdCancelSign(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    const job_id = reqRequireHex("job-id", parseFlag(extra_args, "--job-id"));
+    const request_key = reqRequireHex("request-key", parseFlag(extra_args, "--request-key"));
+    const reason = parseFlag(extra_args, "--reason") orelse "user";
+    if (!carl.request.isValidReason(reason)) {
+        log.err("cancel-sign: --reason must be one of user|timeout|error|replaced", .{});
+        std.process.exit(1);
+    }
+    const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+    const sk = reqParseSk(io, allocator, extra_args, "cancel-sign");
+    const signer_key = carl.secp.publicKeyFromSecret(sk) catch {
+        log.err("cancel-sign: invalid secret key", .{});
+        std.process.exit(1);
+    };
+    var c = carl.request.Cancel{
+        .version = carl.request.CANCEL_VERSION,
+        .request_key = request_key,
+        .worker_key = signer_key,
+        .job_id = job_id,
+        .reason = reason,
+        .requested_at = now,
+        .signature = [_]u8{0} ** 64,
+    };
+    carl.request.validateCancel(c) catch |err| {
+        log.err("cancel-sign: invalid cancel: {}", .{err});
+        std.process.exit(1);
+    };
+    c.signature = try carl.request.signCancel(c, allocator, sk);
+    const wire = try carl.request.encodeCancel(allocator, c);
+    defer allocator.free(wire);
+    const out_path = parseFlag(extra_args, "--out") orelse "cancel.btr";
+    try reqWriteOut(io, out_path, wire);
+    try stdout.print("wrote cancel to {s} (reason={s})\n", .{ out_path, reason });
+    try stdout.flush();
+}
+
+/// `carl grant-sign` -- issue a verifier grant for a job's prompt material.
+fn cmdGrantSign(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    const job_id = reqRequireHex("job-id", parseFlag(extra_args, "--job-id"));
+    const salt = reqRequireHex("salt", parseFlag(extra_args, "--salt"));
+    const body_digest = reqRequireHex("body-digest", parseFlag(extra_args, "--body-digest"));
+    const verifier_key = reqRequireHex("verifier-key", parseFlag(extra_args, "--verifier-key"));
+    const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+    const days = std.fmt.parseUnsigned(u32, parseFlag(extra_args, "--expires-in-days") orelse "30", 10) catch {
+        log.err("grant-sign: --expires-in-days must be a number", .{});
+        std.process.exit(1);
+    };
+    const sk = reqParseSk(io, allocator, extra_args, "grant-sign");
+    const issuer_key = carl.secp.publicKeyFromSecret(sk) catch {
+        log.err("grant-sign: invalid issuer secret key", .{});
+        std.process.exit(1);
+    };
+    var g = carl.request.Grant{
+        .version = carl.request.GRANT_VERSION,
+        .issuer_key = issuer_key,
+        .verifier_key = verifier_key,
+        .job_id = job_id,
+        .salt = salt,
+        .body_digest = body_digest,
+        .expires_at = now + @as(i64, @intCast(days)) * 86_400,
+        .signature = [_]u8{0} ** 64,
+    };
+    carl.request.validateGrant(g) catch |err| {
+        log.err("grant-sign: invalid grant: {}", .{err});
+        std.process.exit(1);
+    };
+    g.signature = try carl.request.signGrant(g, allocator, sk);
+    const wire = try carl.request.encodeGrant(allocator, g);
+    defer allocator.free(wire);
+    const out_path = parseFlag(extra_args, "--out") orelse "grant.btr";
+    try reqWriteOut(io, out_path, wire);
+    try stdout.print("wrote grant to {s}\n", .{out_path});
+    try stdout.flush();
+}
+
+/// `carl request-show <file.btr>` -- decode + verify + print ANY lifecycle
+/// record, dispatching on its domain tag.
+fn cmdRequestShow(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    if (extra_args.len < 1) {
+        log.err("usage: carl request-show <request|quote|caps|status|receipt|cancel|grant>.btr", .{});
+        std.process.exit(1);
+    }
+    const path = extra_args[0];
+    const data = reqRead(io, allocator, path) catch |err| {
+        log.err("request-show: cannot read '{s}': {}", .{ path, err });
+        std.process.exit(1);
+    };
+    defer allocator.free(data);
+    const idx: usize = if (std.mem.indexOf(u8, data, "carl/request/v1") != null) 0 else if (std.mem.indexOf(u8, data, "carl/quote/v1") != null) 1 else if (std.mem.indexOf(u8, data, "carl/status/v1") != null) 2 else if (std.mem.indexOf(u8, data, "carl/receipt/v1") != null) 3 else if (std.mem.indexOf(u8, data, "carl/cancel/v1") != null) 4 else if (std.mem.indexOf(u8, data, "carl/caps/v1") != null) 5 else if (std.mem.indexOf(u8, data, "carl/grant/v1") != null) 6 else {
+        log.err("request-show: '{s}' carries no known domain tag", .{path});
+        std.process.exit(1);
+    };
+    var rc: u8 = 0;
+    switch (idx) {
+        0 => {
+            var req = carl.request.decodeRequest(allocator, data) catch |err| {
+                log.err("request-show: bad request record: {}", .{err});
+                std.process.exit(1);
+            };
+            defer req.deinit(allocator);
+            const ok = try carl.request.verifyRequestSignature(req, allocator);
+            const rid = try carl.request.requestId(req, allocator);
+            const rid_hex = try reqHex32(rid, allocator);
+            defer allocator.free(rid_hex);
+            const pc_hex = try reqHex32(req.prompt_commitment, allocator);
+            defer allocator.free(pc_hex);
+            const bd_hex = try reqHex32(req.body_digest, allocator);
+            defer allocator.free(bd_hex);
+            const rk_hex = try keyHex(req.request_key, allocator);
+            defer allocator.free(rk_hex);
+            try stdout.print("type:     request\nvalid:    {s}\nrequest_id:{s}\nprompt_commitment:{s}\nbody_digest:{s}\nrequest_key:{s}\nverification_profile:{s}\ndeadline:{d}\n", .{
+                if (ok) "yes" else "no", rid_hex, pc_hex, bd_hex, rk_hex, req.verification_profile, req.deadline_epoch,
+            });
+            if (!ok) rc = 1;
+        },
+        1 => {
+            var q = carl.request.decodeQuote(allocator, data) catch |err| {
+                log.err("request-show: bad quote record: {}", .{err});
+                std.process.exit(1);
+            };
+            defer q.deinit(allocator);
+            const ok = try carl.request.verifyQuoteSignature(q, allocator);
+            const qid = try carl.request.quoteId(q, allocator);
+            const qid_hex = try reqHex32(qid, allocator);
+            defer allocator.free(qid_hex);
+            const job_id = carl.request.jobId(q.request_id, qid);
+            const job_hex = try reqHex32(job_id, allocator);
+            defer allocator.free(job_hex);
+            const riq_hex = try reqHex32(q.request_id, allocator);
+            defer allocator.free(riq_hex);
+            try stdout.print("type:     quote\nvalid:    {s}\nquote_id: {s}\nrequest_id:{s}\njob_id:   {s}\nprice:    {d} {s}\nexpires_at:{d}\n", .{
+                if (ok) "yes" else "no", qid_hex, riq_hex, job_hex, q.price, q.currency, q.expires_at,
+            });
+            if (!ok) rc = 1;
+        },
+        2 => {
+            var st = carl.request.decodeStatus(allocator, data) catch |err| {
+                log.err("request-show: bad status record: {}", .{err});
+                std.process.exit(1);
+            };
+            defer st.deinit(allocator);
+            const ok = try carl.request.verifyStatusSignature(st, allocator);
+            const jid_hex = try reqHex32(st.job_id, allocator);
+            defer allocator.free(jid_hex);
+            const wk_hex = try keyHex(st.worker_key, allocator);
+            defer allocator.free(wk_hex);
+            try stdout.print("type:     status\nvalid:    {s}\njob_id:   {s}\nstate:    {s}\nprogress: {d}\ndetail:    {s}\nworker_key:{s}\nupdated_at:{d}\n", .{
+                if (ok) "yes" else "no", jid_hex, st.state, st.progress, st.detail, wk_hex, st.updated_at,
+            });
+            if (!ok) rc = 1;
+        },
+        3 => {
+            var r = carl.request.decodeReceipt(allocator, data) catch |err| {
+                log.err("request-show: bad receipt record: {}", .{err});
+                std.process.exit(1);
+            };
+            defer r.deinit(allocator);
+            const ok = try carl.request.verifyReceiptSignature(r, allocator);
+            const jid_hex = try reqHex32(r.job_id, allocator);
+            defer allocator.free(jid_hex);
+            const od_hex = try reqHex32(r.output_digest, allocator);
+            defer allocator.free(od_hex);
+            try stdout.print("type:     receipt\nvalid:    {s}\njob_id:       {s}\noutput_digest:{s}\noutput_length:{d}\ncompleted_at: {d}\n", .{
+                if (ok) "yes" else "no", jid_hex, od_hex, r.output_length, r.completed_at,
+            });
+            if (!ok) rc = 1;
+        },
+        4 => {
+            var c = carl.request.decodeCancel(allocator, data) catch |err| {
+                log.err("request-show: bad cancel record: {}", .{err});
+                std.process.exit(1);
+            };
+            defer c.deinit(allocator);
+            const ok = try carl.request.verifyCancelSignature(c, allocator);
+            const jid_hex = try reqHex32(c.job_id, allocator);
+            defer allocator.free(jid_hex);
+            try stdout.print("type:     cancel\nvalid:    {s}\njob_id:      {s}\nreason:      {s}\nrequested_at:{d}\n", .{
+                if (ok) "yes" else "no", jid_hex, c.reason, c.requested_at,
+            });
+            if (!ok) rc = 1;
+        },
+        5 => {
+            var c = carl.request.decodeCaps(allocator, data) catch |err| {
+                log.err("request-show: bad caps record: {}", .{err});
+                std.process.exit(1);
+            };
+            defer c.deinit(allocator);
+            const ok = try carl.request.verifyCapsSignature(c, allocator);
+            const rp_hex = try reqHex32(c.run_profile_id, allocator);
+            defer allocator.free(rp_hex);
+            const md_hex = try reqHex32(c.model_digest, allocator);
+            defer allocator.free(md_hex);
+            try stdout.print("type:     caps\nvalid:    {s}\nendpoint:  {s}\nrun_profile_id:{s}\nmodel_digest:{s}\ntools:      {d}\ncontext_limit:{d}\nconcurrency:{d}\nexpires_at: {d}\n", .{
+                if (ok) "yes" else "no", c.endpoint, rp_hex, md_hex, c.tools.len, c.context_limit, c.concurrency, c.expires_at,
+            });
+            if (!ok) rc = 1;
+        },
+        6 => {
+            var g = carl.request.decodeGrant(allocator, data) catch |err| {
+                log.err("request-show: bad grant record: {}", .{err});
+                std.process.exit(1);
+            };
+            defer g.deinit(allocator);
+            const ok = try carl.request.verifyGrantSignature(g, allocator);
+            const jid_hex = try reqHex32(g.job_id, allocator);
+            defer allocator.free(jid_hex);
+            const vk_hex = try keyHex(g.verifier_key, allocator);
+            defer allocator.free(vk_hex);
+            const salt_hex = try reqHex32(g.salt, allocator);
+            defer allocator.free(salt_hex);
+            try stdout.print("type:     grant\nvalid:    {s}\njob_id:      {s}\nverifier_key:{s}\nsalt:        {s}\nexpires_at:  {d}\n", .{
+                if (ok) "yes" else "no", jid_hex, vk_hex, salt_hex, g.expires_at,
+            });
+            if (!ok) rc = 1;
+        },
+        else => unreachable, // idx bounded 0..6 above
+    }
+    try stdout.flush();
+    if (rc != 0) std.process.exit(rc);
 }
 
 test {
