@@ -271,6 +271,10 @@ pub fn main(init: std.process.Init) !void {
         try cmdP4iRoundVerify(init.io, allocator, stdout, args[2..]);
     } else if (std.mem.eql(u8, command, "p4i-verify")) {
         try cmdP4iVerifyEnvelope(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "replay-report-mint")) {
+        try cmdReplayReportMint(init.io, allocator, stdout, args[2..]);
+    } else if (std.mem.eql(u8, command, "replay-report-show")) {
+        try cmdReplayReportShow(init.io, allocator, stdout, args[2..]);
     } else {
         log.err("unknown command: {s}", .{command});
         std.process.exit(1);
@@ -5524,6 +5528,329 @@ fn cmdP4iVerifyEnvelope(
     try stdout.print("op: {s}\nresult: {s}\n", .{ op, @tagName(outcome.reason) });
     try stdout.flush();
     if (outcome.reason != .ok) std.process.exit(1);
+}
+
+// ---------------------------------------------------------------------------
+// REPLAY REPORT — signed publication of what matched under a chosen
+// verification mode (spec §6 Badge 4, §8.3; BUILDLOG Stage 3 line 48: run an
+// explicit non-Qwencoin stock model under Qwencoin-enabled verification and
+// publish what matched and why).
+//
+// `carl replay-report-mint` binds a p4i round record to an explicit
+// checkpoint lineage (stock|qwencoin) + verification mode (standard|qwencoin)
+// + per-evidence match items with reasons, and signs it with the verifier
+// key. mode=qwencoin enforces the signer-set gate: the verifier key must be
+// a pinned, non-revoked signer of a valid unexpired trust record.
+// `carl replay-report-show` re-verifies the signature, re-checks the round
+// binding and the gate, and prints the matched/mismatch table.
+// ---------------------------------------------------------------------------
+
+fn rrDie(comptime fmt: []const u8, args: anytype) noreturn {
+    log.err("replay-report: " ++ fmt, args);
+    std.process.exit(1);
+}
+
+/// Parse a p4i round-record JSON into a RoundRecord, re-verifying the
+/// record's own signatures first (a malformed/badly-signed round fails).
+fn rrParseRound(allocator: std.mem.Allocator, text: []const u8, what: []const u8) carl.p4i.RoundRecord {
+    const verdict = carl.p4i.verifyRoundRecord(allocator, text);
+    if (verdict == .malformed) rrDie("round record '{s}' is malformed or badly signed", .{what});
+    const parsed = carl.json.parse(allocator, text) catch rrDie("round '{s}' is not valid JSON", .{what});
+    // Ownership: the parsed tree is freed here; the three string fields are
+    // duped out so the returned record owns them (a DebugAllocator leak here
+    // would abort the exit path before buffered stdout flushes -- output
+    // silently lost under redirection). Callers free job_id/model/verdict.
+    defer parsed.deinit(allocator);
+    const r: carl.p4i.RoundRecord = .{
+        .protocol = carl.p4i.protocol_version,
+        .job_id = allocator.dupe(u8, p4iJsonStr(parsed.get("job_id") orelse rrDie("round json missing job_id", .{}), "round")) catch rrDie("out of memory", .{}),
+        .model = allocator.dupe(u8, p4iJsonStr(parsed.get("model") orelse rrDie("round json missing model", .{}), "round")) catch rrDie("out of memory", .{}),
+        .worker_pk = p4iJsonHex32(parsed, "round", "worker_pk"),
+        .commitment = p4iJsonHex32(parsed, "round", "commitment"),
+        .salt = p4iJsonHex32(parsed, "round", "salt"),
+        .output_sha256 = p4iJsonHex32(parsed, "round", "output_sha256"),
+        .logprob_root = p4iJsonHex32(parsed, "round", "logprob_root"),
+        .output_len = p4iJsonU64(parsed, "round", "output_len"),
+        .logprob_count = p4iJsonU64(parsed, "round", "logprob_count"),
+        .bond_sats = p4iJsonU64(parsed, "round", "bond_sats"),
+        .commit_height = p4iJsonU64(parsed, "round", "commit_height"),
+        .reveal_height = p4iJsonU64(parsed, "round", "reveal_height"),
+        .commit_sig = p4iJsonHex64(parsed, "round", "commit_sig"),
+        .reveal_sig = p4iJsonHex64(parsed, "round", "reveal_sig"),
+        .verdict = allocator.dupe(u8, p4iJsonStr(parsed.get("verdict") orelse rrDie("round json missing verdict", .{}), "round")) catch rrDie("out of memory", .{}),
+        .receipt_sha256 = p4iJsonHex32(parsed, "round", "receipt_sha256"),
+    };
+    // the record's own verdict field must agree with the re-computed verdict
+    if (!std.mem.eql(u8, r.verdict, @tagName(verdict))) {
+        rrDie("round record verdict field '{s}' disagrees with re-verification ({s})", .{ r.verdict, @tagName(verdict) });
+    }
+    return r;
+}
+
+/// Qwencoin-enabled signer-set gate (fail closed; distinct error names).
+fn rrEnforceGate(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    verifier_pk: [32]u8,
+    mode: carl.replay_report.VerificationMode,
+    extra_args: []const [:0]const u8,
+) void {
+    if (mode != .qwencoin) return;
+    const tp = parseFlag(extra_args, "--trust-file") orelse
+        rrDie("mode=qwencoin requires --trust-file <record> (Qwencoin-enabled verification demands a pinned verifier signer)", .{});
+    const wire = reqRead(io, allocator, tp) catch |err| rrDie("cannot read trust record '{s}': {}", .{ tp, err });
+    const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+    carl.replay_report.checkQwencoinEnabled(verifier_pk, wire, now, allocator) catch |e| {
+        rrDie("Qwencoin-enabled gate FAILED for verifier {s}: {s}", .{ reqHex32Static(verifier_pk), @errorName(e) });
+    };
+}
+
+fn reqHex32Static(x: [32]u8) [64]u8 {
+    var hex: [64]u8 = undefined;
+    carl.secp.toHex(&x, &hex);
+    return hex;
+}
+
+/// Parse --evidence "HEX32:0|1:reason;HEX32:0|1:reason;..." into items.
+fn rrParseEvidence(allocator: std.mem.Allocator, spec: []const u8) []const carl.replay_report.EvidenceItem {
+    var list: std.ArrayList(carl.replay_report.EvidenceItem) = .empty;
+    var it = std.mem.splitScalar(u8, spec, ';');
+    while (it.next()) |raw_item| {
+        if (raw_item.len == 0) continue;
+        const c1 = std.mem.indexOfScalar(u8, raw_item, ':') orelse
+            rrDie("--evidence item '{s}' missing ':' after digest", .{raw_item});
+        const c2 = std.mem.indexOfScalarPos(u8, raw_item, c1 + 1, ':') orelse
+            rrDie("--evidence item '{s}' missing ':' after matched flag", .{raw_item});
+        var digest: [32]u8 = undefined;
+        const dh = raw_item[0..c1];
+        if (dh.len != 64 or !hexToArr(&digest, dh)) rrDie("--evidence digest '{s}' is not 64 lowercase hex", .{dh});
+        const mf = raw_item[c1 + 1];
+        if (mf != '0' and mf != '1') rrDie("--evidence matched flag '{c}' must be 0 or 1", .{mf});
+        const reason = raw_item[c2 + 1 ..];
+        if (reason.len == 0) rrDie("--evidence item for {s} has an empty reason", .{dh[0..8]});
+        list.append(allocator, .{
+            .digest = digest,
+            .matched = mf == '1',
+            .reason = reason,
+        }) catch rrDie("out of memory", .{});
+    }
+    if (list.items.len == 0) rrDie("--evidence spec is empty", .{});
+    return list.toOwnedSlice(allocator) catch rrDie("out of memory", .{});
+}
+
+fn rrJsonEsc(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
+    // report strings are validated printable-ASCII (+job_id: no NUL); escape
+    // only the JSON-special characters.
+    var out = std.ArrayList(u8).empty;
+    for (s) |c| {
+        switch (c) {
+            '"', '\\' => try out.appendSlice(allocator, &[_]u8{ '\\', c }),
+            else => try out.append(allocator, c),
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn rrHex(allocator: std.mem.Allocator, x: [32]u8) ![]u8 {
+    var hex: [64]u8 = undefined;
+    carl.secp.toHex(&x, &hex);
+    return allocator.dupe(u8, &hex);
+}
+
+/// `carl replay-report-mint` — sign the publication report for a round.
+/// rc0 wrote the report, rc1 bad inputs/gate/binding failures.
+fn cmdReplayReportMint(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    const round_path = parseFlag(extra_args, "--round") orelse rrDie("--round required", .{});
+    const lineage_s = parseFlag(extra_args, "--lineage") orelse rrDie("--lineage stock|qwencoin required", .{});
+    const mode_s = parseFlag(extra_args, "--mode") orelse rrDie("--mode standard|qwencoin required", .{});
+    const contract_s = parseFlag(extra_args, "--contract") orelse rrDie("--contract required (e.g. deterministic-v1)", .{});
+    const evidence_s = parseFlag(extra_args, "--evidence") orelse rrDie("--evidence HEX32:0|1:reason;... required", .{});
+    const lineage = carl.replay_report.CheckpointLineage.fromToken(lineage_s) orelse
+        rrDie("--lineage must be stock|qwencoin (got '{s}')", .{lineage_s});
+    const mode = carl.replay_report.VerificationMode.fromToken(mode_s) orelse
+        rrDie("--mode must be standard|qwencoin (got '{s}')", .{mode_s});
+
+    const sk = blk: {
+        const s = parseFlag(extra_args, "--verifier-sk") orelse rrDie("--verifier-sk <64-hex|file> required", .{});
+        break :blk parseMirrorSk(io, allocator, s) catch |err| rrDie("--verifier-sk: {}", .{err});
+    };
+    const verifier_pk = carl.secp.publicKeyFromSecret(sk) catch rrDie("--verifier-sk is not a valid secret key", .{});
+
+    const round_text = reqRead(io, allocator, round_path) catch |err| rrDie("cannot read round '{s}': {}", .{ round_path, err });
+    const round = rrParseRound(allocator, round_text, round_path);
+    const evidence = rrParseEvidence(allocator, evidence_s);
+
+    var rep: carl.replay_report.ReplayReport = .{
+        .protocol = carl.replay_report.protocol_version,
+        .job_id = round.job_id,
+        .model = round.model,
+        .worker_pk = round.worker_pk,
+        .verifier_pk = verifier_pk,
+        .commitment = round.commitment,
+        .lineage = lineage,
+        .mode = mode,
+        .verdict = round.verdict,
+        .evidence = evidence,
+        .contract = contract_s,
+        .signature = [_]u8{0} ** 64,
+    };
+    // fail closed: every evidence digest must BE a round digest, both must be
+    // covered, verdict must agree, matched verdicts must not carry mismatches
+    carl.replay_report.checkRoundBinding(rep, round) catch |e| {
+        rrDie("report does not bind round '{s}': {s} (evidence digests must be the round's output_sha256/logprob_root, both covered, verdict-agreeing)", .{ round.job_id, @errorName(e) });
+    };
+    rrEnforceGate(io, allocator, verifier_pk, mode, extra_args);
+
+    rep.sign(sk) catch |e| rrDie("report signing failed: {}", .{e});
+    // validate AFTER sign: validate() rejects the zero signature placeholder
+    rep.validate() catch |e| rrDie("report validation failed: {s}", .{@errorName(e)});
+    rep.verifySignature() catch |e| rrDie("report self-verify failed: {s}", .{@errorName(e)});
+    const wire = rep.encode(allocator) catch |e| rrDie("report encode failed: {}", .{e});
+    defer allocator.free(wire);
+
+    // publication document: every field + signature + exact signed wire bytes
+    var doc = std.ArrayList(u8).empty;
+    try doc.appendSlice(allocator, "{\"protocol\":\"");
+    try doc.appendSlice(allocator, rep.protocol);
+    try doc.appendSlice(allocator, "\",\"job_id\":\"");
+    try doc.appendSlice(allocator, try rrJsonEsc(allocator, rep.job_id));
+    try doc.appendSlice(allocator, "\",\"model\":\"");
+    try doc.appendSlice(allocator, try rrJsonEsc(allocator, rep.model));
+    try doc.appendSlice(allocator, "\",\"worker_pk\":\"");
+    try doc.appendSlice(allocator, try rrHex(allocator, rep.worker_pk));
+    try doc.appendSlice(allocator, "\",\"verifier_pk\":\"");
+    try doc.appendSlice(allocator, try rrHex(allocator, rep.verifier_pk));
+    try doc.appendSlice(allocator, "\",\"commitment\":\"");
+    try doc.appendSlice(allocator, try rrHex(allocator, rep.commitment));
+    try doc.appendSlice(allocator, "\",\"lineage\":\"");
+    try doc.appendSlice(allocator, lineage.token());
+    try doc.appendSlice(allocator, "\",\"mode\":\"");
+    try doc.appendSlice(allocator, mode.token());
+    try doc.appendSlice(allocator, "\",\"verdict\":\"");
+    try doc.appendSlice(allocator, rep.verdict);
+    try doc.appendSlice(allocator, "\",\"contract\":\"");
+    try doc.appendSlice(allocator, try rrJsonEsc(allocator, rep.contract));
+    try doc.appendSlice(allocator, "\",\"evidence\":[");
+    for (rep.evidence, 0..) |ev, i| {
+        if (i != 0) try doc.appendSlice(allocator, ",");
+        try doc.appendSlice(allocator, "{\"digest\":\"");
+        try doc.appendSlice(allocator, try rrHex(allocator, ev.digest));
+        try doc.appendSlice(allocator, "\",\"matched\":");
+        try doc.appendSlice(allocator, if (ev.matched) "true" else "false");
+        try doc.appendSlice(allocator, ",\"reason\":\"");
+        try doc.appendSlice(allocator, try rrJsonEsc(allocator, ev.reason));
+        try doc.appendSlice(allocator, "\"}");
+    }
+    try doc.appendSlice(allocator, "],\"signature\":\"");
+    var sig_hex: [128]u8 = undefined;
+    carl.secp.toHex(&rep.signature, &sig_hex);
+    try doc.appendSlice(allocator, &sig_hex);
+    try doc.appendSlice(allocator, "\",\"wire_hex\":\"");
+    const wire_hex = try allocator.alloc(u8, wire.len * 2);
+    carl.secp.toHex(wire, wire_hex);
+    try doc.appendSlice(allocator, wire_hex);
+    try doc.appendSlice(allocator, "\"}");
+
+    var matched_count: usize = 0;
+    for (rep.evidence) |ev| {
+        if (ev.matched) matched_count += 1;
+    }
+    if (parseFlag(extra_args, "--out")) |out_path| {
+        try reqWriteOut(io, out_path, doc.items);
+        try stdout.print("wrote replay report to {s} ({d} bytes)\n", .{ out_path, doc.items.len });
+        try stdout.print("job_id:     {s}\n", .{rep.job_id});
+        try stdout.print("model:      {s}\n", .{rep.model});
+        try stdout.print("lineage:    {s}\n", .{lineage.token()});
+        try stdout.print("mode:       {s}\n", .{mode.token()});
+        try stdout.print("verdict:    {s}\n", .{rep.verdict});
+        try stdout.print("badge:      {s}\n", .{if (carl.replay_report.badgeEarned(rep.verdict)) "earned" else "none"});
+        try stdout.print("evidence:   {d}/{d} matched\n", .{ matched_count, rep.evidence.len });
+        try stdout.flush();
+    } else {
+        try stdout.writeAll(doc.items);
+        try stdout.flush();
+    }
+}
+
+/// `carl replay-report-show` — verify + publish what matched and why.
+/// Accepts the mint JSON (wire_hex) or the raw wire bytes. rc0 badge earned,
+/// rc3 valid but no badge, rc1 invalid report/gate/binding failure.
+fn cmdReplayReportShow(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    extra_args: []const [:0]const u8,
+) !void {
+    const in_path = parseFlag(extra_args, "--in") orelse rrDie("--in required", .{});
+    const data = reqRead(io, allocator, in_path) catch |err| rrDie("cannot read '{s}': {}", .{ in_path, err });
+
+    // JSON publication doc (wire_hex) or raw wire bytes
+    var wire: []const u8 = data;
+    var wire_buf: ?[]u8 = null;
+    if (data.len > 0 and data[0] == '{') {
+        const parsed = carl.json.parse(allocator, data) catch rrDie("'{s}' is not valid JSON", .{in_path});
+        const wh = p4iJsonStr(parsed.get("wire_hex") orelse rrDie("report json missing wire_hex", .{}), "report");
+        const buf = try allocator.alloc(u8, wh.len / 2);
+        carl.secp.fromHex(wh, buf) catch rrDie("wire_hex is not valid hex", .{});
+        wire = buf;
+        wire_buf = buf;
+    }
+    defer if (wire_buf) |b| allocator.free(b);
+
+    var rep = carl.replay_report.ReplayReport.decode(allocator, wire) catch |e|
+        rrDie("report decode failed: {s}", .{@errorName(e)});
+    defer rep.deinit(allocator);
+    rep.verifySignature() catch |e| rrDie("report signature INVALID: {s}", .{@errorName(e)});
+
+    // optional round re-binding
+    var round: ?carl.p4i.RoundRecord = null;
+    if (parseFlag(extra_args, "--round")) |rp| {
+        const rd = reqRead(io, allocator, rp) catch |err| rrDie("cannot read round '{s}': {}", .{ rp, err });
+        const r = rrParseRound(allocator, rd, rp);
+        carl.replay_report.checkRoundBinding(rep, r) catch |e|
+            rrDie("report does not bind round '{s}': {s}", .{ r.job_id, @errorName(e) });
+        round = r;
+    } else {
+        // Print to stdout so the warning survives `>log 2>&1` merges (the
+        // stderr/stdout offset-clobber pitfall) and is greppable by E2E.
+        try stdout.print("warning: no --round given; binding not re-checked\n", .{});
+    }
+    rrEnforceGate(io, allocator, rep.verifier_pk, rep.mode, extra_args);
+
+    // publish what matched and why
+    try stdout.print("protocol:   {s}\n", .{rep.protocol});
+    try stdout.print("job_id:     {s}\n", .{rep.job_id});
+    try stdout.print("model:      {s}\n", .{rep.model});
+    try stdout.print("worker_pk:  {s}\n", .{reqHex32Static(rep.worker_pk)});
+    try stdout.print("verifier_pk: {s}\n", .{reqHex32Static(rep.verifier_pk)});
+    try stdout.print("commitment: {s}\n", .{reqHex32Static(rep.commitment)});
+    try stdout.print("lineage:    {s}\n", .{rep.lineage.token()});
+    try stdout.print("mode:       {s}\n", .{rep.mode.token()});
+    try stdout.print("verdict:    {s}\n", .{rep.verdict});
+    try stdout.print("contract:   {s}\n", .{rep.contract});
+    try stdout.print("badge:      {s}\n", .{if (carl.replay_report.badgeEarned(rep.verdict)) "earned" else "none"});
+    try stdout.print("signature:  ok (BIP-340, verifier key)\n", .{});
+    try stdout.print("evidence:\n", .{});
+    var matched_count: usize = 0;
+    for (rep.evidence, 0..) |ev, i| {
+        const label = if (round) |r| (carl.replay_report.digestLabel(ev.digest, r) orelse "unknown") else "round-digest";
+        try stdout.print("  [{d}] {s} {s} {s} reason=\"{s}\"\n", .{
+            i + 1,
+            label,
+            reqHex32Static(ev.digest),
+            if (ev.matched) "MATCHED " else "MISMATCH",
+            ev.reason,
+        });
+        if (ev.matched) matched_count += 1;
+    }
+    try stdout.print("matched:    {d}/{d}\n", .{ matched_count, rep.evidence.len });
+    try stdout.flush();
+    if (!carl.replay_report.badgeEarned(rep.verdict)) std.process.exit(3);
 }
 
 test {
